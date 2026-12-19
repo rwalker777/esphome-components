@@ -102,7 +102,7 @@ UPS USB Port (Type-B)  ←→  USB Cable  ←→  ESP32-S3 USB OTG Port
 ups_hid:
   id: ups_monitor                # Required component ID
   update_interval: 30s           # Polling interval (5s-60s)
-  protocol: auto                 # Protocol: auto, apc, cyberpower, generic
+  protocol: auto                 # Protocol: auto, apc, cyberpower, goldenmate, generic
   simulation_mode: false         # Testing without UPS hardware
 ```
 
@@ -114,13 +114,51 @@ ups_hid:
 
 **Text Sensor Platform**: `manufacturer`, `model`, `status`, `protocol`, `serial_number`, `firmware_version`
 
-**Button Platform**: Beeper control (`enable`, `disable`, `mute`, `test`) + UPS testing (`battery_quick`, `battery_deep`, `ups_test`)
+**Button Platform**: Beeper control (`enable`, `disable`, `mute`, `test`) + UPS testing (`battery_quick`, `battery_deep`, `ups_test`) + [output switching](#switching-the-output) on GoldenMate
 
 **Number Platform**: Delay configuration (`shutdown`, `start`, `reboot`)
 
 > **📦 Complete configuration examples with all platforms are available in [`configs/README.md`](../../configs/README.md)**
 
 ## Advanced Configuration
+
+### GoldenMate
+
+GoldenMate LiFePO4 units are recognised the way [NUT](https://networkupstools.org/) does it: USB ID `075d:0300`,
+or `06da:ffff` when the USB strings contain `BMS` or `Smart-Battery`. They report battery level, voltage, runtime,
+low-charge limit and status. They do **not** report load, input or output voltage, frequency, overload or fault, so
+those entities stay unknown.
+
+#### Switching the output
+
+> **These buttons cut power to everything plugged into the UPS.** They send the same writes as NUT, but nobody has
+> confirmed them on a GoldenMate yet. Try them first with nothing important connected. Remember that the ESP32 itself
+> goes down too if it is powered from the UPS.
+
+```yaml
+button:
+  - platform: ups_hid
+    ups_hid_id: ups_monitor
+    name: "UPS Shutdown and Return"
+    power_action: shutdown_return
+    shutdown_delay: 60s          # Default 20s
+    start_delay: 30s             # Default 30s
+  - platform: ups_hid
+    ups_hid_id: ups_monitor
+    name: "UPS Cancel Shutdown"
+    power_action: shutdown_stop
+```
+
+| `power_action` | Effect |
+|---|---|
+| `shutdown_return` | Output off after `shutdown_delay`, back on when mains power is available |
+| `shutdown_stayoff` | Output off after `shutdown_delay`, and stays off |
+| `load_off` | Output off after `shutdown_delay`, without touching the start timer |
+| `load_on` | Output on after `start_delay` |
+| `shutdown_stop` | Cancel a pending shutdown |
+
+Only the GoldenMate protocol supports `power_action`. The delay `number` entities are refused on GoldenMate, because
+on these units writing a delay starts the countdown.
 
 ### Protocol Selection
 
@@ -131,6 +169,7 @@ ups_hid:
   protocol: auto                 # Default: automatic selection based on USB vendor ID
   # protocol: apc                # Force APC HID protocol
   # protocol: cyberpower         # Force CyberPower HID protocol  
+  # protocol: goldenmate         # Force GoldenMate HID protocol
   # protocol: generic            # Force Generic HID protocol
 ```
 

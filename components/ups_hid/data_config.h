@@ -1,10 +1,20 @@
 #pragma once
 
 #include <string>
+#include <cmath>
 #include <cstdint>
 
 namespace esphome {
 namespace ups_hid {
+
+// Commands that switch the UPS output, named after the NUT instant commands
+enum class PowerAction : uint8_t {
+  LOAD_OFF,          // Output off after the shutdown delay
+  LOAD_ON,           // Output on after the start delay
+  SHUTDOWN_RETURN,   // Output off, then on again once mains power is back
+  SHUTDOWN_STAYOFF,  // Output off until switched on by hand
+  SHUTDOWN_STOP,     // Cancel a pending shutdown
+};
 
 struct ConfigData {
   // Timing configuration

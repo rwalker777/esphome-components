@@ -43,7 +43,6 @@ ups_hid:
   id: ups_monitor
   update_interval: 30s
   simulation_mode: ${simulation_mode}
-  # fallback_nominal_voltage comes from regional template (230V European)
 
 # Platform stubs
 binary_sensor:

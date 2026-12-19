@@ -44,7 +44,6 @@ ups_hid:
   update_interval: 30s
   protocol_timeout: 15s
   protocol: auto
-  fallback_nominal_voltage: ${nominal_voltage}
   simulation_mode: false
 
 # Time configuration with European timezone

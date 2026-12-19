@@ -2,6 +2,7 @@
 
 #include <string>
 #include <cmath>
+#include <optional>
 #include "constants_hid.h"
 
 namespace esphome {
@@ -26,6 +27,8 @@ struct PowerData {
   
   // Power status information
   std::string status{};                // Power status text (Online, On Battery, etc.)
+  std::optional<bool> ac_present{};    // Mains state reported by the UPS (empty = not reported)
+  std::optional<bool> overload{};      // Overload flag from the UPS (empty = not reported)
   
   // Power quality indicators
   bool input_voltage_valid() const {
@@ -40,14 +43,35 @@ struct PowerData {
     return !std::isnan(frequency) && frequency >= FREQUENCY_MIN_VALID && frequency <= FREQUENCY_MAX_VALID;
   }
   
+  // Mains state: what the UPS reports, or inferred from the input voltage
+  bool has_power_state() const {
+    return ac_present.has_value() || input_voltage_valid();
+  }
+  
+  bool is_online() const {
+    return ac_present.value_or(input_voltage_valid());
+  }
+  
+  bool is_on_battery() const {
+    return has_power_state() && !is_online();
+  }
+  
+  bool has_input_range() const {
+    return input_voltage_valid() && (!std::isnan(input_transfer_low) || !std::isnan(input_transfer_high));
+  }
+  
   bool is_input_out_of_range() const {
     if (!input_voltage_valid()) return false;
     return (!std::isnan(input_transfer_low) && input_voltage < input_transfer_low) ||
            (!std::isnan(input_transfer_high) && input_voltage > input_transfer_high);
   }
   
+  bool has_overload_state() const {
+    return overload.has_value() || has_load_info();
+  }
+  
   bool is_overloaded() const {
-    return !std::isnan(load_percent) && load_percent > 95.0f;
+    return overload.value_or(false) || (has_load_info() && load_percent > 95.0f);
   }
   
   bool has_load_info() const {

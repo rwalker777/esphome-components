@@ -86,7 +86,6 @@ namespace esphome
                                        std::min(timeout_ms, static_cast<uint32_t>(300000)));
       }
       void set_protocol_selection(const std::string &protocol) { protocol_selection_ = protocol; }
-      void set_fallback_nominal_voltage(float voltage) { fallback_nominal_voltage_ = voltage; }
 
       // Data getters for sensors (thread-safe)
       UpsData get_ups_data() const { 
@@ -95,7 +94,6 @@ namespace esphome
       }
       std::string get_protocol_name() const;
       uint32_t get_protocol_timeout() const { return protocol_timeout_ms_; }
-      float get_fallback_nominal_voltage() const { return fallback_nominal_voltage_; }
       
       // Convenient state getters for lambda expressions (no sensor entities required)
       bool is_online() const;
@@ -150,7 +148,6 @@ namespace esphome
       uint16_t usb_product_id_{0}; // 0 means auto-detect
       uint32_t protocol_timeout_ms_{10000};
       std::string protocol_selection_{"auto"};
-      float fallback_nominal_voltage_{230.0f};  // European standard (230V) for international compatibility
 
       bool connected_{false};
       uint32_t last_successful_read_{0};
@@ -266,6 +263,9 @@ namespace esphome
       virtual bool set_shutdown_delay(int seconds) { return false; }
       virtual bool set_start_delay(int seconds) { return false; }
       virtual bool set_reboot_delay(int seconds) { return false; }
+      
+      // Switch the UPS output. Delays are in seconds.
+      virtual bool power_action(PowerAction action, uint32_t shutdown_delay, uint32_t start_delay) { return false; }
 
     protected:
       UpsHidComponent *parent_;

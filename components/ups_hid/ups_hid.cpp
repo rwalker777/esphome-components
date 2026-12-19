@@ -233,21 +233,15 @@ bool UpsHidComponent::read_ups_data() {
     return false;
   }
   
-  std::lock_guard<std::mutex> lock(data_mutex_);
-  
-  // Preserve the detected protocol before reset
-  DeviceInfo::DetectedProtocol current_protocol = ups_data_.device.detected_protocol;
-  
-  // Reset data before reading
-  ups_data_.reset();
-  
-  // Restore the detected protocol after reset
-  ups_data_.device.detected_protocol = current_protocol;
-  
-  // Read data through protocol
-  bool success = active_protocol_->read_data(ups_data_);
+  // Read into a fresh copy: a failed read must not wipe the last good data, and
+  // the lock must not be held during slow USB transfers.
+  UpsData fresh;
+  fresh.device.detected_protocol = active_protocol_->get_protocol_type();
+  bool success = active_protocol_->read_data(fresh);
   
   if (success) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    ups_data_ = std::move(fresh);
     ESP_LOGV(TAG, "Successfully read UPS data");
   } else {
     ESP_LOGW(TAG, "Failed to read UPS data via protocol");
@@ -288,7 +282,7 @@ void UpsHidComponent::update_sensors() {
     // Extract appropriate value based on sensor type
     float value = NAN;
     
-    if (type == sensor_type::BATTERY_LEVEL && ups_data_.battery.is_valid()) {
+    if (type == sensor_type::BATTERY_LEVEL) {
       value = ups_data_.battery.level;
     } else if (type == sensor_type::BATTERY_VOLTAGE && !std::isnan(ups_data_.battery.voltage)) {
       value = ups_data_.battery.voltage;
@@ -310,15 +304,19 @@ void UpsHidComponent::update_sensors() {
       value = ups_data_.power.input_transfer_low;
     } else if (type == sensor_type::INPUT_TRANSFER_HIGH && !std::isnan(ups_data_.power.input_transfer_high)) {
       value = ups_data_.power.input_transfer_high;
+    } else if (type == sensor_type::BATTERY_CHARGE_LOW && !std::isnan(ups_data_.battery.charge_low)) {
+      value = ups_data_.battery.charge_low;
+    } else if (type == sensor_type::BATTERY_CHARGE_WARNING && !std::isnan(ups_data_.battery.charge_warning)) {
+      value = ups_data_.battery.charge_warning;
     } else if (type == sensor_type::BATTERY_RUNTIME_LOW && !std::isnan(ups_data_.battery.runtime_low)) {
       value = ups_data_.battery.runtime_low;
     } else if (type == sensor_type::UPS_REALPOWER_NOMINAL && !std::isnan(ups_data_.power.realpower_nominal)) {
       value = ups_data_.power.realpower_nominal;
-    } else if (type == sensor_type::UPS_DELAY_SHUTDOWN && !std::isnan(ups_data_.config.delay_shutdown)) {
+    } else if (type == sensor_type::UPS_DELAY_SHUTDOWN && ups_data_.config.delay_shutdown >= 0) {
       value = ups_data_.config.delay_shutdown;
-    } else if (type == sensor_type::UPS_DELAY_START && !std::isnan(ups_data_.config.delay_start)) {
+    } else if (type == sensor_type::UPS_DELAY_START && ups_data_.config.delay_start >= 0) {
       value = ups_data_.config.delay_start;
-    } else if (type == sensor_type::UPS_DELAY_REBOOT && !std::isnan(ups_data_.config.delay_reboot)) {
+    } else if (type == sensor_type::UPS_DELAY_REBOOT && ups_data_.config.delay_reboot >= 0) {
       value = ups_data_.config.delay_reboot;
     } else if (type == sensor_type::UPS_TIMER_REBOOT && ups_data_.test.timer_reboot != -1) {
       value = ups_data_.test.timer_reboot;
@@ -340,17 +338,28 @@ void UpsHidComponent::update_sensors() {
     const std::string& type = sensor_pair.first;
     binary_sensor::BinarySensor* sensor = sensor_pair.second;
     
-    bool state = false;
+    // Publish only what this read actually reported, so that a feature the UPS
+    // lacks stays unknown and one missed report cannot look like a power failure.
+    const UpsData& d = ups_data_;
+    std::optional<bool> state;
     
-    if (type == binary_sensor_type::ONLINE && ups_data_.power.input_voltage_valid()) {
-      state = true;
-    } else if (type == binary_sensor_type::ON_BATTERY && ups_data_.power.input_voltage_valid()) {
-      state = false; // Opposite of online
-    } else if (type == binary_sensor_type::LOW_BATTERY) {
-      state = ups_data_.battery.is_low();
+    if (type == binary_sensor_type::ONLINE && d.power.has_power_state()) {
+      state = d.power.is_online();
+    } else if (type == binary_sensor_type::ON_BATTERY && d.power.has_power_state()) {
+      state = d.power.is_on_battery();
+    } else if (type == binary_sensor_type::LOW_BATTERY && d.battery.has_low_state()) {
+      state = d.battery.is_low();
+    } else if (type == binary_sensor_type::CHARGING && d.has_charging_state()) {
+      state = d.is_charging();
+    } else if (type == binary_sensor_type::FAULT && d.has_fault_state()) {
+      state = d.has_fault();
+    } else if (type == binary_sensor_type::OVERLOAD && d.power.has_overload_state()) {
+      state = d.power.is_overloaded();
     }
     
-    sensor->publish_state(state);
+    if (state.has_value()) {
+      sensor->publish_state(*state);
+    }
   }
 #endif
   
@@ -673,14 +682,12 @@ void UpsHidComponent::set_fast_polling_mode(bool enable) {
 // Convenient state getters for lambda expressions (no sensor entities required)
 bool UpsHidComponent::is_online() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  // UPS is online when input voltage is valid (same logic as binary sensor update)
-  return ups_data_.power.input_voltage_valid();
+  return ups_data_.power.is_online();
 }
 
 bool UpsHidComponent::is_on_battery() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  // UPS is on battery when NOT online (opposite of online state)
-  return !ups_data_.power.input_voltage_valid();
+  return ups_data_.power.is_on_battery();
 }
 
 bool UpsHidComponent::is_low_battery() const {
@@ -691,18 +698,12 @@ bool UpsHidComponent::is_low_battery() const {
 
 bool UpsHidComponent::is_charging() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  // Charging when online AND battery level is not 100%
-  return ups_data_.power.input_voltage_valid() && 
-         ups_data_.battery.is_valid() && 
-         !std::isnan(ups_data_.battery.level) && 
-         ups_data_.battery.level < 100.0f;
+  return ups_data_.is_charging();
 }
 
 bool UpsHidComponent::has_fault() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  // Check for various fault conditions based on available data
-  return ups_data_.power.is_input_out_of_range() || 
-         (!ups_data_.power.is_valid() && !ups_data_.battery.is_valid());
+  return ups_data_.has_fault();
 }
 
 bool UpsHidComponent::is_overloaded() const {

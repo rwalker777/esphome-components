@@ -5,6 +5,11 @@
 
 #ifdef USE_ESP32
 
+#include "esp_task_wdt.h"
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+
 namespace esphome {
 namespace ups_hid {
 
@@ -24,7 +29,7 @@ Esp32UsbTransport::~Esp32UsbTransport() {
 }
 
 esp_err_t Esp32UsbTransport::initialize() {
-    std::lock_guard<std::mutex> lock(device_mutex_);
+    std::lock_guard<std::recursive_mutex> lock(device_mutex_);
     
     if (initialized_.load()) {
         return ESP_OK;
@@ -53,7 +58,7 @@ esp_err_t Esp32UsbTransport::initialize() {
 }
 
 esp_err_t Esp32UsbTransport::deinitialize() {
-    std::lock_guard<std::mutex> lock(device_mutex_);
+    std::lock_guard<std::recursive_mutex> lock(device_mutex_);
     
     if (!initialized_.load()) {
         return ESP_OK;
@@ -77,215 +82,208 @@ bool Esp32UsbTransport::is_connected() const {
 }
 
 uint16_t Esp32UsbTransport::get_vendor_id() const {
-    std::lock_guard<std::mutex> lock(device_mutex_);
+    std::lock_guard<std::recursive_mutex> lock(device_mutex_);
     return device_.vendor_id;
 }
 
 uint16_t Esp32UsbTransport::get_product_id() const {
-    std::lock_guard<std::mutex> lock(device_mutex_);
+    std::lock_guard<std::recursive_mutex> lock(device_mutex_);
     return device_.product_id;
+}
+
+// ---------------------------------------------------------------------------
+// Control transfers
+//
+// ESP-IDF cannot cancel a control transfer and ignores usb_transfer_t::timeout_ms,
+// so a transfer that we stop waiting for still belongs to the USB driver. Its
+// memory is therefore owned jointly: whichever of the waiting task and the
+// completion callback finishes last frees it.
+// ---------------------------------------------------------------------------
+namespace {
+
+enum class RequestState : uint8_t { PENDING, COMPLETE, ABANDONED };
+
+struct ControlRequest {
+    SemaphoreHandle_t done{nullptr};
+    std::atomic<RequestState> state{RequestState::PENDING};
+    std::shared_ptr<std::atomic<bool>> stalled;
+};
+
+void release_control_transfer(usb_transfer_t *transfer) {
+    auto *request = static_cast<ControlRequest *>(transfer->context);
+    vSemaphoreDelete(request->done);
+    delete request;
+    usb_host_transfer_free(transfer);
+}
+
+void control_transfer_done(usb_transfer_t *transfer) {
+    auto *request = static_cast<ControlRequest *>(transfer->context);
+    if (request->state.exchange(RequestState::COMPLETE) == RequestState::ABANDONED) {
+        // Nobody is waiting any more: clean up and allow new transfers
+        request->stalled->store(false);
+        release_control_transfer(transfer);
+        return;
+    }
+    xSemaphoreGive(request->done);
+}
+
+// Waiting for the UPS blocks the ESPHome main loop, whose watchdog is shorter than
+// the configurable protocol timeout. Only touch the watchdog from a watched task.
+void feed_task_watchdog() {
+    if (esp_task_wdt_status(nullptr) == ESP_OK) {
+        esp_task_wdt_reset();
+    }
+}
+
+}  // namespace
+
+esp_err_t Esp32UsbTransport::control_transfer(uint8_t bmRequestType, uint8_t bRequest,
+                                              uint16_t wValue, uint16_t wIndex,
+                                              const uint8_t* data_out, uint8_t* data_in,
+                                              size_t* length, uint32_t timeout_ms) {
+    if (transfer_stalled_->load()) {
+        ESP_LOGD(ESP32_USB_TAG, "Previous USB transfer is still pending, skipping request");
+        return ESP_ERR_INVALID_STATE;
+    }
+    
+    const size_t data_len = *length;
+    usb_transfer_t *transfer = nullptr;
+    esp_err_t ret = usb_host_transfer_alloc(sizeof(usb_setup_packet_t) + data_len, 0, &transfer);
+    if (ret != ESP_OK) {
+        ESP_LOGE(ESP32_USB_TAG, "Failed to allocate transfer: %s", esp_err_to_name(ret));
+        return ret;
+    }
+    
+    auto *request = new ControlRequest();
+    request->done = xSemaphoreCreateBinary();
+    request->stalled = transfer_stalled_;
+    if (!request->done) {
+        delete request;
+        usb_host_transfer_free(transfer);
+        return ESP_ERR_NO_MEM;
+    }
+    
+    auto *setup = reinterpret_cast<usb_setup_packet_t *>(transfer->data_buffer);
+    setup->bmRequestType = bmRequestType;
+    setup->bRequest = bRequest;
+    setup->wValue = wValue;
+    setup->wIndex = wIndex;
+    setup->wLength = data_len;
+    uint8_t *payload = transfer->data_buffer + sizeof(usb_setup_packet_t);
+    if (data_out) {
+        memcpy(payload, data_out, data_len);
+    }
+    
+    transfer->bEndpointAddress = 0;
+    transfer->num_bytes = sizeof(usb_setup_packet_t) + data_len;
+    transfer->timeout_ms = timeout_ms;
+    transfer->context = request;
+    transfer->callback = control_transfer_done;
+    
+    {
+        // Held so that the USB client task cannot close the device while we submit
+        std::lock_guard<std::recursive_mutex> lock(device_mutex_);
+        if (device_.dev_hdl) {
+            transfer->device_handle = device_.dev_hdl;
+            ret = usb_host_transfer_submit_control(device_.client_hdl, transfer);
+        } else {
+            ret = ESP_ERR_INVALID_STATE;
+        }
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGW(ESP32_USB_TAG, "Failed to submit control transfer: %s", esp_err_to_name(ret));
+        release_control_transfer(transfer);
+        return ret;
+    }
+    
+    bool done = false;
+    uint32_t waited_ms = 0;
+    feed_task_watchdog();
+    while (!done && waited_ms < timeout_ms) {
+        const uint32_t slice_ms = std::min<uint32_t>(timeout_ms - waited_ms, timing::USB_WAIT_SLICE_MS);
+        done = xSemaphoreTake(request->done, pdMS_TO_TICKS(slice_ms)) == pdTRUE;
+        waited_ms += slice_ms;
+        feed_task_watchdog();
+    }
+    
+    if (!done) {
+        // Set before handing over ownership: the callback may run right after that
+        transfer_stalled_->store(true);
+        if (request->state.exchange(RequestState::ABANDONED) != RequestState::COMPLETE) {
+            ESP_LOGW(ESP32_USB_TAG, "Control transfer timed out after %u ms", (unsigned) timeout_ms);
+            return ESP_ERR_TIMEOUT;  // control_transfer_done() frees everything
+        }
+        // It completed at the last moment, so the result is ours after all
+        transfer_stalled_->store(false);
+        xSemaphoreTake(request->done, portMAX_DELAY);
+    }
+    
+    ret = transfer->status == USB_TRANSFER_STATUS_COMPLETED ? ESP_OK : ESP_FAIL;
+    if (ret == ESP_OK && data_in) {
+        const size_t actual = std::max<int>(transfer->actual_num_bytes, 0);
+        const size_t received = actual > sizeof(usb_setup_packet_t) ? actual - sizeof(usb_setup_packet_t) : 0;
+        *length = std::min(received, data_len);
+        memcpy(data_in, payload, *length);
+    }
+    
+    release_control_transfer(transfer);
+    return ret;
 }
 
 esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_id, 
                                            uint8_t* data, size_t* data_len, 
                                            uint32_t timeout_ms) {
-    if (!device_.dev_hdl) {
-        ESP_LOGE(ESP32_USB_TAG, "HID GET_REPORT: No device handle");
-        return ESP_ERR_INVALID_ARG;
-    }
     if (!data || !data_len || *data_len == 0) {
         ESP_LOGE(ESP32_USB_TAG, "HID GET_REPORT: Invalid parameters");
         return ESP_ERR_INVALID_ARG;
     }
-
+    
     ESP_LOGD(ESP32_USB_TAG, "HID GET_REPORT: type=0x%02X, id=0x%02X, max_len=%zu", 
              report_type, report_id, *data_len);
     
-    // Use fixed buffer sizes like working implementation
-    uint8_t buffer[64] = {0}; // Fixed size buffer
-    size_t expected_len = std::min(*data_len, sizeof(buffer));
+    size_t length = std::min(*data_len, limits::MAX_HID_REPORT_SIZE);
+    esp_err_t ret = control_transfer(
+        USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE,
+        0x01,  // HID GET_REPORT
+        (report_type << 8) | report_id, device_.interface_num, nullptr, data, &length, timeout_ms);
     
-    // Create USB control transfer for HID GET_REPORT
-    const uint8_t bmRequestType = USB_BM_REQUEST_TYPE_DIR_IN | 
-                                 USB_BM_REQUEST_TYPE_TYPE_CLASS | 
-                                 USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
-    const uint8_t bRequest = 0x01; // HID GET_REPORT
-    const uint16_t wValue = (report_type << 8) | report_id;
-    const uint16_t wIndex = device_.interface_num;
-    const uint16_t wLength = expected_len;
-    
-    usb_transfer_t *transfer = nullptr;
-    size_t transfer_size = sizeof(usb_setup_packet_t) + expected_len;
-    esp_err_t ret = usb_host_transfer_alloc(transfer_size, 0, &transfer);
+    if (ret == ESP_OK && length == 0) {
+        ret = ESP_FAIL;
+    }
     if (ret != ESP_OK) {
-        ESP_LOGE(ESP32_USB_TAG, "Failed to allocate transfer: %s", esp_err_to_name(ret));
+        ESP_LOGD(ESP32_USB_TAG, "HID GET_REPORT 0x%02X failed: %s", report_id, esp_err_to_name(ret));
+        *data_len = 0;
         return ret;
     }
     
-    // Setup control transfer
-    transfer->device_handle = device_.dev_hdl;
-    transfer->bEndpointAddress = 0;
-    transfer->num_bytes = transfer_size;
-    transfer->timeout_ms = timeout_ms;
-    
-    // Create setup packet
-    usb_setup_packet_t *setup = (usb_setup_packet_t*)transfer->data_buffer;
-    setup->bmRequestType = bmRequestType;
-    setup->bRequest = bRequest;
-    setup->wValue = wValue;
-    setup->wIndex = wIndex;
-    setup->wLength = wLength;
-    
-    // Use semaphore for synchronous operation
-    SemaphoreHandle_t done_sem = xSemaphoreCreateBinary();
-    if (!done_sem) {
-        usb_host_transfer_free(transfer);
-        return ESP_ERR_NO_MEM;
-    }
-    
-    // Simple context for completion
-    struct {
-        SemaphoreHandle_t sem;
-        esp_err_t result;
-        size_t actual_bytes;
-    } ctx = {done_sem, ESP_ERR_TIMEOUT, 0};
-    
-    transfer->context = &ctx;
-    transfer->callback = [](usb_transfer_t *t) {
-        auto *c = static_cast<decltype(ctx)*>(t->context);
-        c->result = (t->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
-        c->actual_bytes = t->actual_num_bytes;
-        xSemaphoreGive(c->sem);
-    };
-    
-    ret = usb_host_transfer_submit_control(device_.client_hdl, transfer);
-    if (ret == ESP_OK) {
-        if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
-            ret = ctx.result;
-            if (ret == ESP_OK && ctx.actual_bytes > sizeof(usb_setup_packet_t)) {
-                size_t data_received = ctx.actual_bytes - sizeof(usb_setup_packet_t);
-                size_t copy_len = std::min(data_received, *data_len);
-                memcpy(data, transfer->data_buffer + sizeof(usb_setup_packet_t), copy_len);
-                *data_len = copy_len;
-                
-                ESP_LOGD(ESP32_USB_TAG, "HID GET_REPORT success: received %zu bytes", *data_len);
-
-                // === VERY_VERBOSE RAW HEX DUMP ===
-                if (*data_len > 0) {
-                    std::string hex_dump = "";
-                    char buf[5];
-                    for (size_t i = 0; i < *data_len; i++) {
-                        snprintf(buf, sizeof(buf), "%02X ", data[i]);
-                        hex_dump += buf;
-                    }
-                    ESP_LOGVV(ESP32_USB_TAG, "Raw Report Data: %s", hex_dump.c_str());
-                }
-            } else {
-                ESP_LOGW(ESP32_USB_TAG, "HID GET_REPORT: No data received");
-                *data_len = 0;
-                ret = ESP_FAIL;
-            }
-        } else {
-            ESP_LOGW(ESP32_USB_TAG, "HID GET_REPORT timeout");
-            ret = ESP_ERR_TIMEOUT;
-        }
-    } else {
-        ESP_LOGW(ESP32_USB_TAG, "Failed to submit HID GET_REPORT: %s", esp_err_to_name(ret));
-    }
-    
-    vSemaphoreDelete(done_sem);
-    usb_host_transfer_free(transfer);
-    return ret;
+    *data_len = length;
+    ESP_LOGV(ESP32_USB_TAG, "HID GET_REPORT 0x%02X: received %zu bytes", report_id, length);
+#if ESPHOME_LOG_LEVEL >= ESPHOME_LOG_LEVEL_VERY_VERBOSE
+    char hex[format_hex_pretty_size(limits::MAX_HID_REPORT_SIZE)];
+    ESP_LOGVV(ESP32_USB_TAG, "Raw Report Data: %s", format_hex_pretty_to(hex, data, length));
+#endif
+    return ESP_OK;
 }
 
 esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_id,
                                            const uint8_t* data, size_t data_len,
                                            uint32_t timeout_ms) {
-    if (!device_.dev_hdl) {
-        ESP_LOGE(ESP32_USB_TAG, "HID SET_REPORT: No device handle");
-        return ESP_ERR_INVALID_ARG;
-    }
     if (!data || data_len == 0) {
         ESP_LOGE(ESP32_USB_TAG, "HID SET_REPORT: Invalid parameters");
         return ESP_ERR_INVALID_ARG;
     }
-
+    
     ESP_LOGD(ESP32_USB_TAG, "HID SET_REPORT: type=0x%02X, id=0x%02X, len=%zu", 
              report_type, report_id, data_len);
     
-    // Create USB control transfer for HID SET_REPORT
-    const uint8_t bmRequestType = USB_BM_REQUEST_TYPE_DIR_OUT | 
-                                 USB_BM_REQUEST_TYPE_TYPE_CLASS | 
-                                 USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
-    const uint8_t bRequest = 0x09; // HID SET_REPORT
-    const uint16_t wValue = (report_type << 8) | report_id;
-    const uint16_t wIndex = device_.interface_num;
-    const uint16_t wLength = data_len;
+    esp_err_t ret = control_transfer(
+        USB_BM_REQUEST_TYPE_DIR_OUT | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE,
+        0x09,  // HID SET_REPORT
+        (report_type << 8) | report_id, device_.interface_num, data, nullptr, &data_len, timeout_ms);
     
-    usb_transfer_t *transfer = nullptr;
-    size_t transfer_size = sizeof(usb_setup_packet_t) + data_len;
-    esp_err_t ret = usb_host_transfer_alloc(transfer_size, 0, &transfer);
     if (ret != ESP_OK) {
-        ESP_LOGE(ESP32_USB_TAG, "Failed to allocate transfer: %s", esp_err_to_name(ret));
-        return ret;
+        ESP_LOGW(ESP32_USB_TAG, "HID SET_REPORT 0x%02X failed: %s", report_id, esp_err_to_name(ret));
     }
-    
-    // Setup control transfer
-    transfer->device_handle = device_.dev_hdl;
-    transfer->bEndpointAddress = 0;
-    transfer->num_bytes = transfer_size;
-    transfer->timeout_ms = timeout_ms;
-    
-    // Create setup packet
-    usb_setup_packet_t *setup = (usb_setup_packet_t*)transfer->data_buffer;
-    setup->bmRequestType = bmRequestType;
-    setup->bRequest = bRequest;
-    setup->wValue = wValue;
-    setup->wIndex = wIndex;
-    setup->wLength = wLength;
-    
-    // Copy data to transfer buffer
-    memcpy(transfer->data_buffer + sizeof(usb_setup_packet_t), data, data_len);
-    
-    // Use semaphore for synchronous operation
-    SemaphoreHandle_t done_sem = xSemaphoreCreateBinary();
-    if (!done_sem) {
-        usb_host_transfer_free(transfer);
-        return ESP_ERR_NO_MEM;
-    }
-    
-    // Simple context for completion
-    struct {
-        SemaphoreHandle_t sem;
-        esp_err_t result;
-    } ctx = {done_sem, ESP_ERR_TIMEOUT};
-    
-    transfer->context = &ctx;
-    transfer->callback = [](usb_transfer_t *t) {
-        auto *c = static_cast<decltype(ctx)*>(t->context);
-        c->result = (t->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
-        xSemaphoreGive(c->sem);
-    };
-    
-    ret = usb_host_transfer_submit_control(device_.client_hdl, transfer);
-    if (ret == ESP_OK) {
-        if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) {
-            ret = ctx.result;
-            if (ret == ESP_OK) {
-                ESP_LOGD(ESP32_USB_TAG, "HID SET_REPORT success");
-            } else {
-                ESP_LOGW(ESP32_USB_TAG, "HID SET_REPORT failed");
-            }
-        } else {
-            ESP_LOGW(ESP32_USB_TAG, "HID SET_REPORT timeout");
-            ret = ESP_ERR_TIMEOUT;
-        }
-    } else {
-        ESP_LOGW(ESP32_USB_TAG, "Failed to submit HID SET_REPORT: %s", esp_err_to_name(ret));
-    }
-    
-    vSemaphoreDelete(done_sem);
-    usb_host_transfer_free(transfer);
     return ret;
 }
 
@@ -293,130 +291,38 @@ esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index,
                                                  std::string& result) {
     result.clear();
     
-    if (!device_.dev_hdl) {
-        set_last_error("USB device not ready");
-        return ESP_ERR_INVALID_STATE;
-    }
-    
-    ESP_LOGD(ESP32_USB_TAG, "USB GET_STRING_DESCRIPTOR: index=%d, language_id=0x0409", string_index);
-    
-    // USB string descriptors can be up to 255 bytes, but typically much smaller
-    const size_t max_string_len = 255;
-    const uint16_t language_id = 0x0409; // English US
-    
-    // USB string descriptor request parameters
-    const uint8_t bmRequestType = USB_BM_REQUEST_TYPE_DIR_IN | 
-                                 USB_BM_REQUEST_TYPE_TYPE_STANDARD | 
-                                 USB_BM_REQUEST_TYPE_RECIP_DEVICE;
-    const uint8_t bRequest = USB_B_REQUEST_GET_DESCRIPTOR;
-    const uint16_t wValue = (USB_B_DESCRIPTOR_TYPE_STRING << 8) | string_index;
-    const uint16_t wIndex = language_id;
-    const uint16_t wLength = max_string_len;
-    
-    usb_transfer_t *transfer = nullptr;
-    size_t transfer_size = sizeof(usb_setup_packet_t) + max_string_len;
-    esp_err_t ret = usb_host_transfer_alloc(transfer_size, 0, &transfer);
+    uint8_t desc[255];
+    size_t length = sizeof(desc);
+    esp_err_t ret = control_transfer(
+        USB_BM_REQUEST_TYPE_DIR_IN | USB_BM_REQUEST_TYPE_TYPE_STANDARD | USB_BM_REQUEST_TYPE_RECIP_DEVICE,
+        USB_B_REQUEST_GET_DESCRIPTOR,
+        (USB_B_DESCRIPTOR_TYPE_STRING << 8) | string_index,
+        0x0409,  // English (US)
+        nullptr, desc, &length, timing::USB_SEMAPHORE_TIMEOUT_MS);
     if (ret != ESP_OK) {
-        set_last_error("Failed to allocate string descriptor transfer: " + std::string(esp_err_to_name(ret)));
+        ESP_LOGW(ESP32_USB_TAG, "USB string descriptor %d request failed: %s", string_index, esp_err_to_name(ret));
         return ret;
     }
     
-    // Setup control transfer
-    transfer->device_handle = device_.dev_hdl;
-    transfer->bEndpointAddress = 0; // Control endpoint
-    transfer->num_bytes = transfer_size;
-    transfer->timeout_ms = timing::USB_CONTROL_TRANSFER_TIMEOUT_MS;
-    
-    // Create setup packet
-    usb_setup_packet_t *setup = (usb_setup_packet_t*)transfer->data_buffer;
-    setup->bmRequestType = bmRequestType;
-    setup->bRequest = bRequest;
-    setup->wValue = wValue;
-    setup->wIndex = wIndex;
-    setup->wLength = wLength;
-    
-    // Use semaphore for synchronous operation
-    SemaphoreHandle_t done_sem = xSemaphoreCreateBinary();
-    if (!done_sem) {
-        usb_host_transfer_free(transfer);
-        return ESP_ERR_NO_MEM;
+    // Two header bytes (total length, descriptor type), then UTF-16LE text
+    if (length < 2 || desc[0] < 2 || desc[1] != USB_B_DESCRIPTOR_TYPE_STRING) {
+        ESP_LOGW(ESP32_USB_TAG, "Invalid string descriptor %d (%zu bytes)", string_index, length);
+        return ESP_ERR_INVALID_RESPONSE;
     }
     
-    // Context for completion
-    struct {
-        SemaphoreHandle_t sem;
-        esp_err_t result;
-        size_t actual_bytes;
-    } ctx = {done_sem, ESP_ERR_TIMEOUT, 0};
-    
-    transfer->context = &ctx;
-    transfer->callback = [](usb_transfer_t *t) {
-        auto *c = static_cast<decltype(ctx)*>(t->context);
-        c->result = (t->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
-        c->actual_bytes = t->actual_num_bytes;
-        xSemaphoreGive(c->sem);
-    };
-    
-    ret = usb_host_transfer_submit_control(device_.client_hdl, transfer);
-    if (ret == ESP_OK) {
-        if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timing::USB_SEMAPHORE_TIMEOUT_MS)) == pdTRUE) {
-            ret = ctx.result;
-            if (ret == ESP_OK && ctx.actual_bytes > sizeof(usb_setup_packet_t)) {
-                // Parse the USB string descriptor
-                uint8_t *desc_data = transfer->data_buffer + sizeof(usb_setup_packet_t);
-                size_t desc_len = ctx.actual_bytes - sizeof(usb_setup_packet_t);
-                
-                if (desc_len >= 2) {
-                    uint8_t bLength = desc_data[0];        // Total length of descriptor
-                    uint8_t bDescriptorType = desc_data[1]; // Should be USB_B_DESCRIPTOR_TYPE_STRING (0x03)
-                    
-                    if (bDescriptorType == USB_B_DESCRIPTOR_TYPE_STRING && bLength >= 2) {
-                        // USB string descriptors are UTF-16LE encoded, skip the 2-byte header
-                        size_t string_data_len = std::min(static_cast<size_t>(bLength - 2), desc_len - 2);
-                        uint8_t *string_data = desc_data + 2;
-                        
-                        // Convert UTF-16LE to ASCII (simplified, handles ASCII characters)
-                        result.reserve(string_data_len / 2);
-                        for (size_t i = 0; i < string_data_len; i += 2) {
-                            if (i + 1 < string_data_len) {
-                                uint16_t utf16_char = string_data[i] | (string_data[i + 1] << 8);
-                                if (utf16_char < 128 && utf16_char > 0) { // ASCII range, non-null
-                                    result += static_cast<char>(utf16_char);
-                                } else if (utf16_char >= 128) {
-                                    result += '?'; // Non-ASCII character placeholder
-                                }
-                            }
-                        }
-                        
-                        // Trim trailing whitespace
-                        while (!result.empty() && std::isspace(result.back())) {
-                            result.pop_back();
-                        }
-                        
-                        ESP_LOGI(ESP32_USB_TAG, "USB string descriptor %d: \"%s\"", string_index, result.c_str());
-                    } else {
-                        ESP_LOGW(ESP32_USB_TAG, "Invalid string descriptor: type=0x%02X, length=%d", bDescriptorType, bLength);
-                        ret = ESP_ERR_INVALID_RESPONSE;
-                    }
-                } else {
-                    ESP_LOGW(ESP32_USB_TAG, "String descriptor too short: %zu bytes", desc_len);
-                    ret = ESP_ERR_INVALID_SIZE;
-                }
-            } else {
-                ESP_LOGW(ESP32_USB_TAG, "USB string descriptor request failed or no data received");
-                ret = ESP_FAIL;
-            }
-        } else {
-            ESP_LOGW(ESP32_USB_TAG, "USB string descriptor request timeout");
-            ret = ESP_ERR_TIMEOUT;
+    const size_t end = std::min<size_t>(desc[0], length);
+    for (size_t i = 2; i + 1 < end; i += 2) {
+        const uint16_t c = desc[i] | (desc[i + 1] << 8);
+        if (c != 0) {
+            result += c < 128 ? static_cast<char>(c) : '?';
         }
-    } else {
-        ESP_LOGW(ESP32_USB_TAG, "Failed to submit string descriptor request: %s", esp_err_to_name(ret));
+    }
+    while (!result.empty() && std::isspace(static_cast<unsigned char>(result.back()))) {
+        result.pop_back();
     }
     
-    vSemaphoreDelete(done_sem);
-    usb_host_transfer_free(transfer);
-    return ret;
+    ESP_LOGD(ESP32_USB_TAG, "USB string descriptor %d: \"%s\"", string_index, result.c_str());
+    return ESP_OK;
 }
 
 std::string Esp32UsbTransport::get_last_error() const {
@@ -629,64 +535,6 @@ esp_err_t Esp32UsbTransport::find_endpoints() {
     return ESP_OK;
 }
 
-esp_err_t Esp32UsbTransport::submit_control_transfer(uint8_t bmRequestType, uint8_t bRequest,
-                                                   uint16_t wValue, uint16_t wIndex,
-                                                   uint8_t* data, size_t data_len,
-                                                   uint32_t timeout_ms) {
-    std::lock_guard<std::mutex> lock(device_mutex_);
-    
-    if (!device_.dev_hdl) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    
-    usb_transfer_t *transfer;
-    esp_err_t ret = usb_host_transfer_alloc(sizeof(usb_setup_packet_t) + data_len, 0, &transfer);
-    if (ret != ESP_OK) {
-        set_last_error("Transfer alloc failed: " + std::string(esp_err_to_name(ret)));
-        return ret;
-    }
-    
-    // Setup packet
-    usb_setup_packet_t *setup = (usb_setup_packet_t *)transfer->data_buffer;
-    setup->bmRequestType = bmRequestType;
-    setup->bRequest = bRequest;
-    setup->wValue = wValue;
-    setup->wIndex = wIndex;
-    setup->wLength = data_len;
-    
-    if (data_len > 0 && data) {
-        if (bmRequestType & USB_BM_REQUEST_TYPE_DIR_IN) {
-            // IN transfer - device to host
-            memset(transfer->data_buffer + sizeof(usb_setup_packet_t), 0, data_len);
-        } else {
-            // OUT transfer - host to device
-            memcpy(transfer->data_buffer + sizeof(usb_setup_packet_t), data, data_len);
-        }
-    }
-    
-    transfer->device_handle = device_.dev_hdl;
-    transfer->bEndpointAddress = 0; // Control endpoint
-    transfer->callback = nullptr;
-    transfer->context = nullptr;
-    transfer->num_bytes = sizeof(usb_setup_packet_t) + data_len;
-    transfer->timeout_ms = timeout_ms;
-    
-    ret = usb_host_transfer_submit_control(device_.client_hdl, transfer);
-    if (ret != ESP_OK) {
-        usb_host_transfer_free(transfer);
-        set_last_error("Control transfer submit failed: " + std::string(esp_err_to_name(ret)));
-        return ret;
-    }
-    
-    // Copy response data back
-    if (data_len > 0 && data && (bmRequestType & USB_BM_REQUEST_TYPE_DIR_IN)) {
-        memcpy(data, transfer->data_buffer + sizeof(usb_setup_packet_t), data_len);
-    }
-    
-    usb_host_transfer_free(transfer);
-    return ESP_OK;
-}
-
 void Esp32UsbTransport::usb_client_event_callback(const usb_host_client_event_msg_t* event_msg, void* arg) {
     Esp32UsbTransport* transport = static_cast<Esp32UsbTransport*>(arg);
     
@@ -710,7 +558,7 @@ void Esp32UsbTransport::usb_client_event_callback(const usb_host_client_event_ms
 void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
     ESP_LOGI(ESP32_USB_TAG, "Handling new USB device at address %d", dev_addr);
     
-    std::lock_guard<std::mutex> lock(device_mutex_);
+    std::lock_guard<std::recursive_mutex> lock(device_mutex_);
     
     // Check if we already have a device connected
     if (device_.dev_hdl != nullptr) {
@@ -777,7 +625,7 @@ void Esp32UsbTransport::handle_new_device(uint8_t dev_addr) {
 void Esp32UsbTransport::handle_device_gone(usb_device_handle_t dev_hdl) {
     ESP_LOGI(ESP32_USB_TAG, "Handling USB device disconnection");
     
-    std::lock_guard<std::mutex> lock(device_mutex_);
+    std::lock_guard<std::recursive_mutex> lock(device_mutex_);
     
     if (device_.dev_hdl == dev_hdl) {
         connected_ = false;
@@ -866,7 +714,7 @@ void Esp32UsbTransport::usb_client_task(void* arg) {
     while (transport->usb_tasks_running_.load()) {
         if (transport->device_.client_hdl) {
             // Use shorter timeout for more responsive event processing
-            esp_err_t ret = usb_host_client_handle_events(transport->device_.client_hdl, timing::USB_CLIENT_EVENT_TIMEOUT_MS);
+            esp_err_t ret = usb_host_client_handle_events(transport->device_.client_hdl, pdMS_TO_TICKS(timing::USB_CLIENT_EVENT_TIMEOUT_MS));
             
             if (ret == ESP_ERR_TIMEOUT) {
                 // Timeout is normal - continue processing

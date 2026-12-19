@@ -255,11 +255,7 @@ bool GenericHidProtocol::read_data(UpsData &data) {
     }
   }
 
-  // Set generic manufacturer/model if not already set
-  if (data.device.manufacturer.empty())
-  {
-    data.device.manufacturer = protocol::GENERIC;
-  }
+  // Identify the device by its USB IDs if no model name is known
   if (data.device.model.empty())
   {
     uint16_t vid = parent_->get_vendor_id();
@@ -268,17 +264,6 @@ bool GenericHidProtocol::read_data(UpsData &data) {
     snprintf(model_str, sizeof(model_str), "HID UPS %04X:%04X", vid, pid);
     data.device.model = model_str;
   }
-
-  // Ensure we have at least basic power status
-  if (success && data.power.status.empty())
-  {
-    // If we got data but no power status, assume online
-    data.power.status = status::ONLINE;
-    data.power.input_voltage = parent_->get_fallback_nominal_voltage(); // Use configured fallback voltage
-  }
-
-  // Set default test result
-  data.test.ups_test_result = test::RESULT_NO_TEST;
 
   return success;
 }
@@ -468,11 +453,12 @@ void GenericHidProtocol::parse_battery_status(uint8_t *data, size_t len, UpsData
       if (status & 0x01)
       {
         ups_data.power.status = status::ONLINE;
-        ups_data.power.input_voltage = parent_->get_fallback_nominal_voltage(); // Use configured fallback voltage
+        ups_data.power.ac_present = true;
       }
       if (status & 0x02)
       {
         ups_data.power.status = status::ON_BATTERY;
+        ups_data.power.ac_present = false;
         ups_data.power.input_voltage = NAN;
       }
 
@@ -498,9 +484,10 @@ void GenericHidProtocol::parse_battery_status(uint8_t *data, size_t len, UpsData
         ups_data.battery.status = battery_status::FULLY_CHARGED;
       }
 
-      if (status & 0x04)
+      const bool low = (status & 0x04) != 0;
+      ups_data.battery.low_flag = ups_data.battery.low_flag.value_or(false) || low;
+      if (low)
       {
-        ups_data.battery.charge_low = battery::LOW_THRESHOLD_PERCENT; // Low battery threshold
         // Also update status to indicate low battery condition
         if (ups_data.battery.status.empty())
         {
@@ -566,18 +553,22 @@ void GenericHidProtocol::parse_present_status(uint8_t *data, size_t len, UpsData
     if (status & 0x02)
     {
       ups_data.power.status = status::ON_BATTERY;
+      ups_data.power.ac_present = false;
       ups_data.power.input_voltage = NAN;
     }
 
     if (status & 0x04)
     {
       ups_data.power.status = status::ONLINE;
-      ups_data.power.input_voltage = parent_->get_fallback_nominal_voltage(); // Use configured fallback voltage
+      ups_data.power.ac_present = true;
     }
 
-    if (status & 0x08)
+    const bool low = (status & 0x08) != 0;
+    ups_data.battery.low_flag = ups_data.battery.low_flag.value_or(false) || low;
+    ups_data.power.overload = (status & 0x20) != 0;
+    ups_data.battery.fault = (status & 0x40) != 0;
+    if (low)
     {
-      ups_data.battery.charge_low = battery::LOW_THRESHOLD_PERCENT; // Low battery threshold
       // Also update status to indicate low battery condition
       if (ups_data.battery.status.empty())
       {
@@ -645,11 +636,12 @@ void GenericHidProtocol::parse_general_status(uint8_t *data, size_t len, UpsData
     if (byte1 & 0x01)
     {
       ups_data.power.status = status::ONLINE;
-      ups_data.power.input_voltage = parent_->get_fallback_nominal_voltage(); // Use configured fallback voltage
+      ups_data.power.ac_present = true;
     }
     if (byte1 & 0x10)
     {
       ups_data.power.status = status::ON_BATTERY;
+      ups_data.power.ac_present = false;
       ups_data.power.input_voltage = NAN;
     }
 
@@ -825,38 +817,9 @@ void GenericHidProtocol::parse_input_sensitivity(uint8_t *data, size_t len, UpsD
         }
       }
 
-      // Fallback to reasonable default
-      ups_data.config.input_sensitivity = sensitivity::NORMAL;
-      ESP_LOGW(GEN_TAG, "Using default 'normal' sensitivity (%s) due to unexpected value: %d",
-               style, sensitivity_raw);
     }
-    else
-    {
-      // Values 4-99 - provide extended mapping for unknown devices
-      if (sensitivity_raw <= 10)
-      {
-        // Map to nearest known value
-        if (sensitivity_raw <= 3)
-        {
-          ups_data.config.input_sensitivity = sensitivity::HIGH;
-        }
-        else if (sensitivity_raw <= 6)
-        {
-          ups_data.config.input_sensitivity = sensitivity::NORMAL;
-        }
-        else
-        {
-          ups_data.config.input_sensitivity = sensitivity::LOW;
-        }
-        ESP_LOGI(GEN_TAG, "Generic input sensitivity (%s, mapped): %s (raw: %d)",
-                 style, ups_data.config.input_sensitivity.c_str(), sensitivity_raw);
-      }
-      else
-      {
-        ups_data.config.input_sensitivity = sensitivity::UNKNOWN;
-        ESP_LOGW(GEN_TAG, "Unknown generic sensitivity value (%s): %d", style, sensitivity_raw);
-      }
-    }
+    ups_data.config.input_sensitivity = sensitivity::UNKNOWN;
+    ESP_LOGW(GEN_TAG, "Unknown generic sensitivity value (%s): %d", style, sensitivity_raw);
     break;
   }
 }

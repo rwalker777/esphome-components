@@ -79,7 +79,7 @@ class ESPHomeRunner:
                 capture_output=True,
                 text=True,
                 timeout=timeout,
-                cwd=Path("/workspace")  # Always use workspace root
+                cwd=Path(__file__).parent.parent  # Always use workspace root
             )
             duration = time.time() - start_time
             return {
@@ -118,7 +118,7 @@ class ESPHomeRunner:
                 capture_output=True,
                 text=True,
                 timeout=timeout,
-                cwd=Path("/workspace")  # Always use workspace root
+                cwd=Path(__file__).parent.parent  # Always use workspace root
             )
             duration = time.time() - start_time
             return {
@@ -159,7 +159,7 @@ class ESPHomeRunner:
                 capture_output=True,
                 text=True,
                 timeout=300,  # 5 minutes max
-                cwd=Path("/workspace")  # Always use workspace root
+                cwd=Path(__file__).parent.parent  # Always use workspace root
             )
             
             test_duration = time.time() - start_time

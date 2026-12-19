@@ -10,6 +10,9 @@ UpsHidButton = ups_hid_ns.class_("UpsHidButton", button.Button, cg.Component)
 
 CONF_BEEPER_ACTION = "beeper_action"
 CONF_TEST_ACTION = "test_action"
+CONF_POWER_ACTION = "power_action"
+CONF_SHUTDOWN_DELAY = "shutdown_delay"
+CONF_START_DELAY = "start_delay"
 
 BEEPER_ACTIONS = {
     "enable": "enable",
@@ -26,25 +29,36 @@ TEST_ACTIONS = {
     "ups_stop": "ups_stop"
 }
 
-# Support either beeper_action or test_action, but not both
+PowerAction = ups_hid_ns.enum("PowerAction", is_class=True)
+POWER_ACTIONS = {
+    "load_off": PowerAction.LOAD_OFF,
+    "load_on": PowerAction.LOAD_ON,
+    "shutdown_return": PowerAction.SHUTDOWN_RETURN,
+    "shutdown_stayoff": PowerAction.SHUTDOWN_STAYOFF,
+    "shutdown_stop": PowerAction.SHUTDOWN_STOP,
+}
+
+
 def validate_button_config(config):
-    beeper_action = config.get(CONF_BEEPER_ACTION)
-    test_action = config.get(CONF_TEST_ACTION)
-    
-    if beeper_action is not None and test_action is not None:
-        raise cv.Invalid("Cannot specify both 'beeper_action' and 'test_action' on the same button")
-    
-    if beeper_action is None and test_action is None:
-        raise cv.Invalid("Must specify either 'beeper_action' or 'test_action'")
-    
+    if CONF_POWER_ACTION not in config:
+        for option in (CONF_SHUTDOWN_DELAY, CONF_START_DELAY):
+            if option in config:
+                raise cv.Invalid(f"'{option}' can only be used with 'power_action'")
     return config
+
+
+MAX_DELAY = cv.Range(max=cv.TimePeriod(hours=2))
 
 CONFIG_SCHEMA = cv.All(
     button.button_schema(UpsHidButton).extend({
         cv.GenerateID(CONF_UPS_HID_ID): cv.use_id(UpsHidComponent),
         cv.Optional(CONF_BEEPER_ACTION): cv.enum(BEEPER_ACTIONS, lower=True),
         cv.Optional(CONF_TEST_ACTION): cv.enum(TEST_ACTIONS, lower=True),
+        cv.Optional(CONF_POWER_ACTION): cv.enum(POWER_ACTIONS, lower=True),
+        cv.Optional(CONF_SHUTDOWN_DELAY): cv.All(cv.positive_time_period_seconds, MAX_DELAY),
+        cv.Optional(CONF_START_DELAY): cv.All(cv.positive_time_period_seconds, MAX_DELAY),
     }).extend(cv.COMPONENT_SCHEMA),
+    cv.has_exactly_one_key(CONF_BEEPER_ACTION, CONF_TEST_ACTION, CONF_POWER_ACTION),
     validate_button_config,
 )
 
@@ -61,3 +75,12 @@ async def to_code(config):
         cg.add(var.set_beeper_action(config[CONF_BEEPER_ACTION]))
     elif CONF_TEST_ACTION in config:
         cg.add(var.set_test_action(config[CONF_TEST_ACTION]))
+    else:
+        # The default delays are the ones NUT uses
+        cg.add(
+            var.set_power_action(
+                config[CONF_POWER_ACTION],
+                config.get(CONF_SHUTDOWN_DELAY, cv.TimePeriod(seconds=20)).total_seconds,
+                config.get(CONF_START_DELAY, cv.TimePeriod(seconds=30)).total_seconds,
+            )
+        )

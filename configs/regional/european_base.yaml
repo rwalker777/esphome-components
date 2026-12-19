@@ -12,7 +12,6 @@ ups_hid:
   update_interval: 30s
   protocol_timeout: 15s
   protocol: auto
-  fallback_nominal_voltage: 230.0  # European standard voltage - used only when AC power unavailable
   simulation_mode: false
 
 # Time configuration with European timezone

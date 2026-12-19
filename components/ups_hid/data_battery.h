@@ -2,6 +2,7 @@
 
 #include <string>
 #include <cmath>
+#include <optional>
 
 namespace esphome {
 namespace ups_hid {
@@ -17,6 +18,8 @@ struct BatteryData {
   float charge_low{NAN};               // Low battery threshold (%)
   float charge_warning{NAN};           // Warning battery threshold (%)
   float runtime_low{NAN};              // Low runtime threshold (minutes)
+  std::optional<bool> low_flag{};      // Low battery flag from the UPS (empty = not reported)
+  std::optional<bool> fault{};         // Internal failure flag from the UPS (empty = not reported)
   
   // Battery status information
   std::string status{};                // Battery status text
@@ -28,8 +31,12 @@ struct BatteryData {
     return !std::isnan(level) || !std::isnan(voltage) || !std::isnan(runtime_minutes);
   }
   
+  bool has_low_state() const {
+    return low_flag.has_value() || (!std::isnan(level) && !std::isnan(charge_low));
+  }
+  
   bool is_low() const {
-    return !std::isnan(level) && !std::isnan(charge_low) && level <= charge_low;
+    return low_flag.value_or(false) || (!std::isnan(level) && !std::isnan(charge_low) && level <= charge_low);
   }
   
   bool is_warning() const {

@@ -3,6 +3,7 @@ import esphome.config_validation as cv
 from esphome.components import sensor
 from esphome.const import (
     CONF_TYPE,
+    CONF_UNIT_OF_MEASUREMENT,
     DEVICE_CLASS_BATTERY,
     DEVICE_CLASS_VOLTAGE,
     DEVICE_CLASS_POWER_FACTOR,
@@ -146,10 +147,16 @@ CONFIG_SCHEMA = sensor.sensor_schema(
 
 async def to_code(config):
     parent = await cg.get_variable(config[CONF_UPS_HID_ID])
+    sensor_type = config[CONF_TYPE]
+
+    # The unit has to be in the config before the entity is created: ESPHome no
+    # longer has a set_unit_of_measurement() setter to apply it afterwards.
+    if CONF_UNIT_OF_MEASUREMENT not in config and "unit" in SENSOR_TYPES[sensor_type]:
+        config[CONF_UNIT_OF_MEASUREMENT] = SENSOR_TYPES[sensor_type]["unit"]
+
     var = await sensor.new_sensor(config)
     await cg.register_component(var, config)
 
-    sensor_type = config[CONF_TYPE]
     cg.add(var.set_sensor_type(sensor_type))
     cg.add(parent.register_sensor(var, sensor_type))
 
@@ -158,8 +165,5 @@ async def to_code(config):
         sensor_config = SENSOR_TYPES[sensor_type]
 
         # Override config with sensor type defaults if not specified
-        if "unit_of_measurement" not in config and "unit" in sensor_config:
-            cg.add(var.set_unit_of_measurement(sensor_config["unit"]))
-
         if "accuracy_decimals" not in config and "accuracy_decimals" in sensor_config:
             cg.add(var.set_accuracy_decimals(sensor_config["accuracy_decimals"]))

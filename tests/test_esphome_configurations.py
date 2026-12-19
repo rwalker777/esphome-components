@@ -14,8 +14,8 @@ class TestConfigurationValidation:
     @pytest.mark.ci
     @pytest.mark.parametrize("config", [
         "configs/testing/minimal_simulation.yaml",
-        "configs/testing/basic_test_standalone.yaml", 
-        "configs/testing/simulation_test_standalone.yaml"
+        "configs/testing/basic_test.yaml", 
+        "configs/testing/simulation_test.yaml"
     ])
     def test_config_validation(self, esphome_runner, workspace_root, config):
         """Test that configurations validate successfully"""
@@ -175,7 +175,7 @@ class TestSimulationMode:
     @pytest.mark.simulation
     @pytest.mark.parametrize("config", [
         "configs/testing/minimal_simulation.yaml",
-        "configs/testing/simulation_test_standalone.yaml"
+        "configs/testing/simulation_test.yaml"
     ])
     def test_simulation_runs(self, esphome_runner, workspace_root, config):
         """Test that simulation mode runs without hardware"""
@@ -204,7 +204,7 @@ class TestSimulationMode:
     @pytest.mark.simulation
     def test_simulation_generates_sensor_data(self, esphome_runner, workspace_root):
         """Test that simulation generates realistic sensor data"""
-        config_path = workspace_root / "configs/testing/simulation_test_standalone.yaml"
+        config_path = workspace_root / "configs/testing/simulation_test.yaml"
         
         result = esphome_runner.run_simulation(config_path, duration=20)
         

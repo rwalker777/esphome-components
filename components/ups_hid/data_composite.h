@@ -35,6 +35,24 @@ struct UpsCompositeData {
     return battery.is_valid() && power.is_valid();
   }
   
+  bool has_charging_state() const {
+    return power.has_power_state() && !battery.status.empty();
+  }
+  
+  bool is_charging() const {
+    // "Charging", possibly followed by a suffix such as " - Replace Battery"
+    return power.is_online() && battery.status.rfind("Charging", 0) == 0;
+  }
+  
+  bool has_fault_state() const {
+    return battery.fault.has_value() || power.has_input_range();
+  }
+  
+  bool has_fault() const {
+    return power.is_input_out_of_range() || battery.fault.value_or(false) ||
+           (!power.is_valid() && !battery.is_valid());
+  }
+  
   // Clean reset without legacy flags
   void reset() {
     battery.reset();

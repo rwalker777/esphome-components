@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include <memory>
 #include <mutex>
 #include <set>
 #include <atomic>
@@ -64,9 +65,14 @@ private:
     };
     
     UsbDevice device_;
-    mutable std::mutex device_mutex_;
+    // Recursive: initialize() holds it while handling already-connected devices
+    mutable std::recursive_mutex device_mutex_;
     std::atomic<bool> connected_{false};
     std::atomic<bool> initialized_{false};
+    
+    // Set while a timed-out control transfer is still owned by the USB driver.
+    // Shared with that transfer, which may outlive this object.
+    std::shared_ptr<std::atomic<bool>> transfer_stalled_{std::make_shared<std::atomic<bool>>(false)};
     
     // USB Host Library management
     TaskHandle_t usb_lib_task_handle_{nullptr};
@@ -92,10 +98,13 @@ private:
     esp_err_t find_endpoints();
     
     void set_last_error(const std::string& error);
-    esp_err_t submit_control_transfer(uint8_t bmRequestType, uint8_t bRequest,
-                                    uint16_t wValue, uint16_t wIndex,
-                                    uint8_t* data, size_t data_len,
-                                    uint32_t timeout_ms);
+    
+    // Blocking control transfer. Sends data_out or fills data_in (the other is null);
+    // *length is the buffer size and, for reads, returns the number of bytes received.
+    esp_err_t control_transfer(uint8_t bmRequestType, uint8_t bRequest,
+                               uint16_t wValue, uint16_t wIndex,
+                               const uint8_t* data_out, uint8_t* data_in,
+                               size_t* length, uint32_t timeout_ms);
 };
 
 } // namespace ups_hid

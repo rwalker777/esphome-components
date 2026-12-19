@@ -1,6 +1,7 @@
 """UPS HID Component for ESPHome - Enhanced validation and configuration."""
 
 import esphome.codegen as cg
+from esphome.components.esp32 import add_idf_component, idf_version
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_ID,
@@ -97,15 +98,14 @@ def validate_update_interval(value):
     return value
 
 
-def validate_fallback_nominal_voltage(value):
-    """Validate fallback nominal voltage for international compatibility."""
-    value = cv.voltage(value)
-    
-    if value < 80.0:
-        raise cv.Invalid("Fallback nominal voltage must be at least 80V")
-    if value > 300.0:
-        raise cv.Invalid("Fallback nominal voltage must be at most 300V")
-    
+def ignore_fallback_nominal_voltage(value):
+    """Accept the old option so that existing configs still build."""
+    import logging
+    logging.getLogger(__name__).warning(
+        "'%s' no longer does anything and can be removed: input voltage is only "
+        "published when the UPS reports it.",
+        CONF_FALLBACK_NOMINAL_VOLTAGE,
+    )
     return value
 
 
@@ -120,12 +120,11 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(
                 CONF_PROTOCOL_TIMEOUT, default="15s"
             ): validate_protocol_timeout,
-            # Protocol selection: auto (default), apc, cyberpower, generic
+            # Protocol selection: auto (default), apc, cyberpower, goldenmate, generic
             cv.Optional(CONF_PROTOCOL, default="auto"): cv.one_of(
                 "auto", "apc", "cyberpower", "goldenmate", "generic", lower=True
             ),
-            # Fallback nominal voltage (European 230V default for international compatibility)
-            cv.Optional(CONF_FALLBACK_NOMINAL_VOLTAGE, default="230V"): validate_fallback_nominal_voltage,
+            cv.Optional(CONF_FALLBACK_NOMINAL_VOLTAGE): ignore_fallback_nominal_voltage,
         }
     ).extend(cv.polling_component_schema("30s"))
      .extend(cv.COMPONENT_SCHEMA),
@@ -134,6 +133,11 @@ CONFIG_SCHEMA = cv.All(
 
 
 async def to_code(config):
+    # ESP-IDF 6.0 moved the USB host driver (usb/usb_host.h) out of core and into
+    # a managed component. Keep the version in step with ESPHome's own usb_host.
+    if idf_version() >= cv.Version(6, 0, 0):
+        add_idf_component(name="espressif/usb", ref="1.6.1")
+
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
 
@@ -147,4 +151,3 @@ async def to_code(config):
     
     cg.add(var.set_protocol_timeout(config[CONF_PROTOCOL_TIMEOUT]))
     cg.add(var.set_protocol_selection(config[CONF_PROTOCOL]))
-    cg.add(var.set_fallback_nominal_voltage(config[CONF_FALLBACK_NOMINAL_VOLTAGE]))

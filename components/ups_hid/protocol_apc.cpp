@@ -286,11 +286,6 @@ bool ApcHidProtocol::read_data(UpsData &data) {
     data.device.model.clear();
   }
   
-  // Set default test result
-  if (data.test.ups_test_result.empty()) {
-    data.test.ups_test_result = test::RESULT_NO_TEST;
-  }
-  
   return success;
 }
 
@@ -507,17 +502,18 @@ void ApcReportParser::parse_present_status_report(const HidReport &report, UpsDa
   if (report.data.size() >= 3) {
     uint8_t second_byte = report.data[2];
     overload = (second_byte & APC_PRESENT_OVERLOAD) != 0;  // Offset 8 = bit 0 of second byte
+    data.power.overload = overload;
     ESP_LOGD(APC_HID_TAG, "Second status byte: 0x%02X, Overload: %d", second_byte, overload);
   }
   
   // Update power status based on AC presence and discharging
   if (ac_present && !discharging) {
-    // Note: Can't access parent_->get_fallback_nominal_voltage() in static method
-    // The voltage will be set by the actual voltage reports if available
     data.power.status = status::ONLINE;
+    data.power.ac_present = true;
   } else {
     data.power.input_voltage = NAN;     // No AC input
     data.power.status = status::ON_BATTERY;
+    data.power.ac_present = false;
   }
   
   // Update battery status
@@ -530,11 +526,9 @@ void ApcReportParser::parse_present_status_report(const HidReport &report, UpsDa
   }
   
   // Handle battery issues
-  if (below_capacity || shutdown_imminent) {
-    data.battery.charge_low = battery::LOW_THRESHOLD_PERCENT;  // Indicate low battery threshold
-    if (shutdown_imminent) {
-      data.battery.status += battery_status::SHUTDOWN_IMMINENT_SUFFIX;
-    }
+  data.battery.low_flag = below_capacity || shutdown_imminent;
+  if (shutdown_imminent) {
+    data.battery.status += battery_status::SHUTDOWN_IMMINENT_SUFFIX;
   }
   
   if (need_replacement) {
@@ -652,15 +646,7 @@ void ApcReportParser::parse_battery_report(const HidReport &report, UpsData &dat
       // Convert seconds to minutes to match ESPHome sensor expectations
       data.battery.runtime_minutes = static_cast<float>(runtime_raw) / 60.0f;
       ESP_LOGI(APC_HID_TAG, "Runtime: %d seconds (%.1f minutes)", runtime_raw, data.battery.runtime_minutes);
-    } else {
-      // Set estimate based on battery level if raw value seems invalid
-      data.battery.runtime_minutes = data.battery.level * 0.5f; 
-      ESP_LOGV(APC_HID_TAG, "Using estimated runtime: %.0f minutes", data.battery.runtime_minutes);
     }
-  } else {
-    // Set reasonable default if runtime not available
-    data.battery.runtime_minutes = data.battery.level * 0.5f; // Rough estimate based on battery level
-    ESP_LOGV(APC_HID_TAG, "Using estimated runtime: %.0f minutes", data.battery.runtime_minutes);
   }
 }
 
@@ -688,12 +674,12 @@ void ApcReportParser::parse_status_report(const HidReport &report, UpsData &data
   
   // Update power status based on AC presence and discharging
   if (ac_present && !discharging) {
-    // Note: Can't access parent_->get_fallback_nominal_voltage() in static method
-    // The voltage will be set by the actual voltage reports if available
     data.power.status = status::ONLINE;
+    data.power.ac_present = true;
   } else {
     data.power.input_voltage = NAN;     // No AC input
     data.power.status = status::ON_BATTERY;
+    data.power.ac_present = false;
   }
   
   // Update battery status
@@ -706,6 +692,7 @@ void ApcReportParser::parse_status_report(const HidReport &report, UpsData &data
   }
   
   // Check battery health
+  data.battery.fault = internal_failure;
   if (!good || internal_failure || need_replacement) {
     if (need_replacement) {
       data.battery.status += battery_status::REPLACE_BATTERY_SUFFIX;
@@ -719,6 +706,7 @@ void ApcReportParser::parse_status_report(const HidReport &report, UpsData &data
   // Check for additional status bytes if available (flexible parsing)
   if (report.data.size() >= 3) {
     uint8_t overload_byte = report.data[2];
+    data.power.overload = overload_byte > 0;
     if (overload_byte > 0) {
       data.power.status += " - Overload";
     }
@@ -726,9 +714,7 @@ void ApcReportParser::parse_status_report(const HidReport &report, UpsData &data
   
   if (report.data.size() >= 4) {
     uint8_t shutdown_byte = report.data[3];
-    if (shutdown_byte > 0) {
-      data.battery.charge_low = battery::LOW_THRESHOLD_PERCENT;  // Indicate low battery threshold
-    }
+    data.battery.low_flag = data.battery.low_flag.value_or(false) || shutdown_byte > 0;
   }
   
   ESP_LOGI(APC_HID_TAG, "UPS Status - AC:%s, Charging:%s, Discharging:%s, Good:%s, Status:\"%s\"", 
@@ -1148,22 +1134,8 @@ void ApcHidProtocol::parse_beeper_status_report(const HidReport &report, UpsData
           }
         }
         
-        // Fallback for large values - use boolean logic
-        data.config.beeper_status = "enabled";  // Assume enabled for non-zero large values
-        ESP_LOGW(APC_HID_TAG, "Using default 'enabled' beeper due to unexpected value: %d", beeper_value);
-      } else {
-        // Values 4-99 - extend mapping for future APC models
-        if (beeper_value >= 4 && beeper_value <= 10) {
-          // Map higher values to muted/custom modes
-          data.config.beeper_status = "muted";
-          ESP_LOGI(APC_HID_TAG, "APC beeper status: muted (extended value) (raw: %d)", beeper_value);
-        } else {
-          // General fallback - use boolean interpretation
-          data.config.beeper_status = (beeper_value == 0) ? "disabled" : "enabled";
-          ESP_LOGW(APC_HID_TAG, "Unknown APC beeper value %d, using boolean interpretation: %s", 
-                   beeper_value, data.config.beeper_status.c_str());
-        }
       }
+      ESP_LOGW(APC_HID_TAG, "Unknown APC beeper value %d, ignoring", beeper_value);
       break;
   }
 }
@@ -1317,8 +1289,9 @@ void ApcHidProtocol::read_missing_dynamic_values(UpsData &data) {
   
   // Set timer values based on delay settings (negative indicates no active countdown)
   // NUT shows these as derived from delay values when no countdown is active
-  data.test.timer_shutdown = -static_cast<int16_t>(data.config.delay_shutdown);
-  data.test.timer_start = -static_cast<int16_t>(data.config.delay_start);
+  if (data.config.delay_shutdown > 0) {
+    data.test.timer_shutdown = -data.config.delay_shutdown;
+  }
   // timer_reboot is set in parse_ups_delay_reboot_report() if available
   
   // ups.firmware.aux needs to be extracted from firmware string
@@ -1489,11 +1462,8 @@ void ApcHidProtocol::parse_ups_delay_shutdown_report(const HidReport &report, Up
   int16_t delay_raw = static_cast<int16_t>(report.data[1] | (report.data[2] << 8));
   
   if (delay_raw == -1) {
-    // NUT shows 20 seconds for this APC model when HID shows -1
-    // This is likely a model-specific default value
-    data.config.delay_shutdown = 20;  // Use NUT's processed value
-    ESP_LOGI(APC_HID_TAG, "APC UPS delay shutdown: %d seconds (processed from HID value %d)", 
-             data.config.delay_shutdown, delay_raw);
+    // Not set. NUT shows its own driver default (20 s) here, not a value from the UPS.
+    ESP_LOGD(APC_HID_TAG, "APC UPS delay shutdown: not set");
   } else {
     data.config.delay_shutdown = delay_raw;
     ESP_LOGI(APC_HID_TAG, "APC UPS delay shutdown: %d seconds (raw: %d)", 
@@ -2216,9 +2186,6 @@ bool ApcHidProtocol::read_timer_data(UpsData &data) {
     }
     success = true;
   }
-  
-  // APC doesn't have a separate "start" timer - use reboot timer value
-  data.test.timer_start = data.test.timer_reboot;
   
   if (success) {
     ESP_LOGD(APC_HID_TAG, "APC timer data updated - shutdown: %d, start: %d, reboot: %d",

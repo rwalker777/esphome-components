@@ -1,68 +1,52 @@
 #pragma once
 
 #include "ups_hid.h"
+#include "goldenmate_report.h"
 
 namespace esphome {
 namespace ups_hid {
 
-  /**
- * GoldenMate UPS Protocol
+/**
+ * GoldenMate UPS Protocol (USB IDs 075d:0300 and 06da:ffff)
  *
- * Vendor: 0x075D, Product: (Various)
- * Used by GoldenMate UPS units over USB.
+ * Follows the iDowell/GoldenMate support in Network UPS Tools
+ * (drivers/idowell-hid.c): the device is recognised by its USB ID or strings,
+ * and all live data comes from Feature report 0x01. See goldenmate_report.h for
+ * the report layout.
  *
- * Data sources:
- * Report 0x01 (Feature, 21 bytes) - binary status:
- * byte 11: battery % (0-100)
- * bytes 12-13 LE16: runtime to empty (seconds)
- *
- * Report 0x0C (Feature, 64+ bytes) - contains packed ASCII at bytes 30-61:
- * Field 1 (4 chars): Current × 100 (e.g., "1491" = 14.91 A) -> mapped to load_percent
- * Field 2 (4 chars): Voltage × 100 (e.g., "1400" = 14.00 V) -> mapped to battery.voltage
- * Field 3 (4 chars): Power × 10 (e.g., "2084" = 208.4 W) -> mapped to input_voltage
- * Field 4 (3 chars): SOC % (e.g., "100" = 100 %) -> mapped to battery.level
- * Field 5 (3 chars): Capacity Ah × 10 (e.g., "599" = 59.9 Ah) -> mapped to frequency
- * Field 6 (3 chars): Cycles (e.g., "205" = 205) -> mapped to output_voltage
- * Field 7 (3 chars): Temp × 10 (e.g., "350" = 35.0 °C) -> mapped to input_transfer_low
- * Field 8 (8 chars): Status bits
- *
- * Implementation Details:
- * - Runtime is extracted from characters 0-3 of the packed string.
- * - SOC % is extracted from characters 12-14 of the packed string.
- * - Status bits are checked at character index 24.
+ * The HID descriptor has no load, input voltage or output voltage, so those
+ * sensors stay empty on these units.
  */
 class GoldenMateProtocol : public UpsProtocolBase {
  public:
-  GoldenMateProtocol(UpsHidComponent *parent) : UpsProtocolBase(parent) {}
+  explicit GoldenMateProtocol(UpsHidComponent *parent) : UpsProtocolBase(parent) {}
 
   bool detect() override;
   bool initialize() override;
   bool read_data(UpsData &data) override;
   DeviceInfo::DetectedProtocol get_protocol_type() const override { return DeviceInfo::PROTOCOL_GENERIC_HID; }
   std::string get_protocol_name() const override { return "GoldenMate"; }
+  bool power_action(PowerAction action, uint32_t shutdown_delay, uint32_t start_delay) override;
+  // On these units the delays are commands, not settings: writing one starts the countdown
+  bool set_shutdown_delay(int seconds) override;
+  bool set_start_delay(int seconds) override;
 
  private:
-  static const uint8_t REPORT_ID_STATUS = 0x01;
-  static const uint8_t REPORT_ID_MEGATEC = 0x0C;
+  // USB string descriptor indexes, as declared in report 0x01
+  static constexpr uint8_t STRING_MANUFACTURER = 1;
+  static constexpr uint8_t STRING_PRODUCT = 2;
+  static constexpr uint8_t STRING_SERIAL = 3;
+  static constexpr uint8_t STRING_CHEMISTRY = 4;
+  static constexpr int STRING_ATTEMPTS = 3;
 
-  // Offsets for Megatec packed string (bytes 30-61)
-  static constexpr int OFFSET_RUNTIME = 0;
-  static constexpr int OFFSET_SOC     = 12;
-  static constexpr int OFFSET_STATUS   = 24;
+  // NUT waits this long between two writes; some units drop commands that arrive too fast
+  static constexpr uint32_t COMMAND_GAP_MS = 125;
 
-  bool is_full_ = true;
-  int below_100_count_ = 0;
-
-
-  struct HidReport {
-    uint8_t report_id;
-    std::vector<uint8_t> data;
-    HidReport() : report_id(0) {}
-  };
-
-  bool read_feature_report(uint8_t report_id, HidReport &report);
-  bool parse_binary_status(const HidReport &report, UpsData &data);
-  bool parse_megatec_string(const HidReport &report, UpsData &data);
+  // Read once at initialization; they do not change while connected
+  std::string manufacturer_;
+  std::string model_;
+  std::string serial_number_;
+  std::string battery_type_;
 };
 
 }  // namespace ups_hid

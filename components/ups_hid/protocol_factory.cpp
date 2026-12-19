@@ -64,9 +64,11 @@ void ProtocolFactory::ensure_initialized() {
         info.creator = create_goldenmate_protocol;
         info.name = "GoldenMate";
         info.description = "GoldenMate HID Protocol";
-        info.supported_vendors = {0x075D};
+        // 0x06DA is Phoenixtec's ID, shared by many brands; detect() checks the strings
+        info.supported_vendors = {0x075D, 0x06DA};
         info.priority = 200;
         register_protocol_for_vendor(0x075D, info);
+        register_protocol_for_vendor(0x06DA, info);
     }
 
     // Register Generic protocol as fallback

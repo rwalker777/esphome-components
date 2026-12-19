@@ -1,3 +1,6 @@
+#include "esphome/core/defines.h"
+#ifdef USE_NUMBER
+
 #include "control_number.h"
 #include "esphome/core/log.h"
 
@@ -7,8 +10,7 @@ namespace ups_hid {
 static const char *const TAG_NUMBER = "ups_hid.number";
 
 void UpsDelayNumber::setup() {
-  ESP_LOGD(TAG_NUMBER, "Setting up UPS delay number '%s' for %s", 
-           this->get_name().c_str(), this->delay_type_to_string());
+  ESP_LOGD(TAG_NUMBER, "Setting up UPS %s delay number", this->delay_type_to_string());
 }
 
 void UpsDelayNumber::dump_config() {
@@ -71,3 +73,5 @@ const char *UpsDelayNumber::delay_type_to_string() const {
 
 }  // namespace ups_hid
 }  // namespace esphome
+
+#endif  // USE_NUMBER

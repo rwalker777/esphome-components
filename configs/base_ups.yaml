@@ -70,7 +70,6 @@ ups_hid:
   update_interval: ${update_interval}
   protocol_timeout: ${protocol_timeout}
   protocol: auto
-  fallback_nominal_voltage: 230V  # European standard (IEC 60038) for better international compatibility
   simulation_mode: ${simulation_mode}
 
 # Note: Status LED has been moved to a separate package for better modularity

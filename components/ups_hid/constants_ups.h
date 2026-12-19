@@ -24,6 +24,7 @@ namespace timing {
     static constexpr uint32_t USB_CONTROL_TRANSFER_TIMEOUT_MS = 1000;  // 1 second
     static constexpr uint32_t USB_SEMAPHORE_TIMEOUT_MS = 1000;         // 1 second  
     static constexpr uint32_t USB_CLIENT_EVENT_TIMEOUT_MS = 100;       // 100ms for event polling
+    static constexpr uint32_t USB_WAIT_SLICE_MS = 500;                 // Feed the watchdog this often while waiting
 }
 
 // ==================== Protocol Limits ====================
@@ -40,7 +41,6 @@ namespace limits {
 
 // ==================== Battery Constants ====================
 namespace battery {
-    static constexpr float LOW_THRESHOLD_PERCENT = 10.0f;
     static constexpr float MAX_LEVEL_PERCENT = 100.0f;
     static constexpr float VOLTAGE_SCALE_FACTOR = 10.0f;
     static constexpr float ALTERNATIVE_PERCENTAGE_SCALE = 200.0f;
@@ -56,9 +56,6 @@ namespace voltage {
 
 // ==================== Default Timer Values ====================
 namespace defaults {
-    static constexpr int CYBERPOWER_SHUTDOWN_DELAY_SEC = 60;
-    static constexpr int CYBERPOWER_STARTUP_DELAY_SEC = 120;
-    static constexpr int REBOOT_TIMER_DEFAULT = -10;
     static constexpr uint16_t AUTO_DETECT_VENDOR_ID = 0;
     static constexpr uint16_t AUTO_DETECT_PRODUCT_ID = 0;
 }
@@ -177,6 +174,8 @@ namespace sensor_type {
     static constexpr const char* BATTERY_LEVEL = "battery_level";
     static constexpr const char* BATTERY_VOLTAGE = "battery_voltage";
     static constexpr const char* BATTERY_VOLTAGE_NOMINAL = "battery_voltage_nominal";
+    static constexpr const char* BATTERY_CHARGE_LOW = "battery_charge_low";
+    static constexpr const char* BATTERY_CHARGE_WARNING = "battery_charge_warning";
     static constexpr const char* RUNTIME = "runtime";
     static constexpr const char* INPUT_VOLTAGE = "input_voltage";
     static constexpr const char* INPUT_VOLTAGE_NOMINAL = "input_voltage_nominal";
@@ -200,6 +199,7 @@ namespace binary_sensor_type {
     static constexpr const char* ONLINE = "online";
     static constexpr const char* ON_BATTERY = "on_battery";
     static constexpr const char* LOW_BATTERY = "low_battery";
+    static constexpr const char* FAULT = "fault";
     static constexpr const char* OVERLOAD = "overload";
     static constexpr const char* BUCK = "buck";
     static constexpr const char* BOOST = "boost";

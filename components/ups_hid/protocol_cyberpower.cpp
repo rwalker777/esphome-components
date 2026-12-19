@@ -361,11 +361,12 @@ void CyberPowerProtocol::parse_present_status_report(const HidReport &report, Up
   
   // Update power status based on AC presence
   if (ac_present && !discharging) {
-    data.power.input_voltage = parent_->get_fallback_nominal_voltage();  // Use configured fallback voltage when AC present
     data.power.status = status::ONLINE;
+    data.power.ac_present = true;
   } else {
     data.power.input_voltage = NAN;     // No AC input
     data.power.status = status::ON_BATTERY;
+    data.power.ac_present = false;
   }
   
   // Set battery status based on charging/discharging state
@@ -380,11 +381,9 @@ void CyberPowerProtocol::parse_present_status_report(const HidReport &report, Up
   }
   
   // Set low battery indicators
-  if (low_battery || time_limit_expired) {
-    data.battery.charge_low = battery::LOW_THRESHOLD_PERCENT;  // Indicate low battery threshold
-    if (time_limit_expired) {
-      data.battery.status += battery_status::TIME_LIMIT_EXPIRED_SUFFIX;
-    }
+  data.battery.low_flag = low_battery || time_limit_expired;
+  if (time_limit_expired) {
+    data.battery.status += battery_status::TIME_LIMIT_EXPIRED_SUFFIX;
   }
   
   ESP_LOGD(CP_TAG, "Status: AC:%s Charging:%s OnBatt:%s LowBatt:%s BattStatus:\"%s\"", 
@@ -550,9 +549,7 @@ void CyberPowerProtocol::parse_delay_shutdown_report(const HidReport &report, Up
   // Handle 0xFFFF as "disabled" (not -1)
   uint16_t delay_raw_unsigned = report.data[1] | (report.data[2] << 8);
   if (delay_raw_unsigned == 0xFFFF) {
-    // When disabled, use NUT default for CyberPower (DEFAULT_OFFDELAY_CPS = 60)
-    data.config.delay_shutdown = defaults::CYBERPOWER_SHUTDOWN_DELAY_SEC;  
-    ESP_LOGD(CP_TAG, "UPS delay shutdown: %d seconds (default, raw: 0xFFFF)", defaults::CYBERPOWER_SHUTDOWN_DELAY_SEC);
+    ESP_LOGD(CP_TAG, "UPS delay shutdown: not set");
   } else {
     int16_t delay_raw = static_cast<int16_t>(delay_raw_unsigned);
     data.config.delay_shutdown = delay_raw;
@@ -570,9 +567,7 @@ void CyberPowerProtocol::parse_delay_start_report(const HidReport &report, UpsDa
   // Handle 0xFFFF as "disabled" (not -1)
   uint16_t delay_raw_unsigned = report.data[1] | (report.data[2] << 8);
   if (delay_raw_unsigned == 0xFFFF) {
-    // When disabled, use NUT default for CyberPower (DEFAULT_ONDELAY_CPS = 120)
-    data.config.delay_start = defaults::CYBERPOWER_STARTUP_DELAY_SEC;
-    ESP_LOGD(CP_TAG, "UPS delay start: %d seconds (default, raw: 0xFFFF)", defaults::CYBERPOWER_STARTUP_DELAY_SEC);
+    ESP_LOGD(CP_TAG, "UPS delay start: not set");
   } else {
     int16_t delay_raw = static_cast<int16_t>(delay_raw_unsigned);
     data.config.delay_start = delay_raw;
@@ -642,9 +637,7 @@ void CyberPowerProtocol::parse_input_sensitivity_report(const HidReport &report,
           }
         }
         
-        // Fallback for problematic values
-        data.config.input_sensitivity = sensitivity::NORMAL;
-        ESP_LOGW(CP_TAG, "Using default 'normal' sensitivity due to unexpected value: %d", sensitivity_raw);
+        data.config.input_sensitivity = sensitivity::UNKNOWN;
       } else {
         // Values 3-99 - extend mapping for future CyberPower models
         if (sensitivity_raw == 3) {
@@ -845,16 +838,13 @@ void CyberPowerProtocol::read_missing_dynamic_values(UpsData &data) {
     }
   }
   
-  // 5. Set static/derived values based on NUT behavior  
-  data.test.ups_test_result = test::RESULT_NO_TEST;  // Default test result
   
   // NOTE: battery_status is now properly set based on charging state in parse_present_status_report
   
   // 5. Timer values represent active countdown (negative when no countdown active)
   // NUT shows: ups.timer.shutdown: -60, ups.timer.start: -60
-  data.test.timer_shutdown = -data.config.delay_shutdown;  // Negative indicates no active countdown
-  data.test.timer_start = -data.config.delay_start;        // Negative indicates no active countdown  
-  data.test.timer_reboot = defaults::REBOOT_TIMER_DEFAULT;  // CyberPower doesn't have separate reboot timer, use default
+  data.test.timer_shutdown = -std::abs(data.config.delay_shutdown);
+  data.test.timer_start = -std::abs(data.config.delay_start);
   
   ESP_LOGD(CP_TAG, "Completed reading CyberPower missing dynamic values");
 }
@@ -1333,16 +1323,7 @@ bool CyberPowerProtocol::read_timer_data(UpsData &data) {
     // During actual shutdown, the timer would show positive countdown values
     
     // In normal operation, CyberPower timers should be negative of the configured delay
-    if (data.config.delay_shutdown > 0) {
-      // Normal operation - timer is inactive, show negative of configuration value
-      data.test.timer_shutdown = -data.config.delay_shutdown;
-      ESP_LOGV(CP_TAG, "Timer shutdown inactive: %d (config: %d)", 
-               data.test.timer_shutdown, data.config.delay_shutdown);
-    } else {
-      // Use default if no configuration available
-      data.test.timer_shutdown = -defaults::CYBERPOWER_SHUTDOWN_DELAY_SEC;
-      ESP_LOGV(CP_TAG, "Timer shutdown inactive (default): %d", data.test.timer_shutdown);
-    }
+    data.test.timer_shutdown = -std::abs(data.config.delay_shutdown);
     
     // TODO: During actual UPS shutdown, we would need to detect the active countdown state
     // This would require monitoring for changing values or specific status indicators
@@ -1357,21 +1338,9 @@ bool CyberPowerProtocol::read_timer_data(UpsData &data) {
     parse_delay_start_report(delay_start_report, data);
     
     // Follow same pattern as shutdown timer
-    if (data.config.delay_start > 0) {
-      // Normal operation - timer is inactive, show negative of configuration value
-      data.test.timer_start = -data.config.delay_start;
-      ESP_LOGV(CP_TAG, "Timer start inactive: %d (config: %d)", 
-               data.test.timer_start, data.config.delay_start);
-    } else {
-      // Use default if no configuration available
-      data.test.timer_start = -defaults::CYBERPOWER_STARTUP_DELAY_SEC;
-      ESP_LOGV(CP_TAG, "Timer start inactive (default): %d", data.test.timer_start);
-    }
+    data.test.timer_start = -std::abs(data.config.delay_start);
     success = true;
   }
-  
-  // CyberPower typically doesn't have a separate reboot timer, use shutdown timer
-  data.test.timer_reboot = data.test.timer_shutdown;
   
   if (success) {
     ESP_LOGD(CP_TAG, "CyberPower timer data updated - shutdown: %d, start: %d, reboot: %d",

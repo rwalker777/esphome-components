@@ -1,8 +1,8 @@
 #include "protocol_goldenmate.h"
+#include "constants_ups.h"
 #include "protocol_factory.h"
+#include "esphome/core/hal.h"
 #include "esphome/core/log.h"
-#include <cstring>
-#include <cstdlib>
 
 namespace esphome {
 namespace ups_hid {
@@ -10,178 +10,143 @@ namespace ups_hid {
 static const char *const GM_TAG = "ups_hid.goldenmate";
 
 // Explicit global creator function to satisfy the factory's extern requirement
-std::unique_ptr<UpsProtocolBase> create_goldenmate_protocol(UpsHidComponent* parent) {
+std::unique_ptr<UpsProtocolBase> create_goldenmate_protocol(UpsHidComponent *parent) {
   return std::make_unique<GoldenMateProtocol>(parent);
 }
 
-bool GoldenMateProtocol::read_feature_report(uint8_t report_id, HidReport &report) {
-  if (!parent_->is_device_connected()) {
-    return false;
+bool GoldenMateProtocol::detect() {
+  const uint16_t vendor_id = parent_->get_vendor_id();
+  const uint16_t product_id = parent_->get_product_id();
+
+  // Like NUT, go by the USB ID and strings only. A failed report read here must
+  // not push a real GoldenMate onto the generic protocol.
+  std::string manufacturer, product;
+  if (vendor_id != 0x075D) {
+    for (int attempt = 0; attempt < STRING_ATTEMPTS; attempt++) {
+      const bool got_manufacturer = parent_->get_string_descriptor(STRING_MANUFACTURER, manufacturer) == ESP_OK;
+      const bool got_product = parent_->get_string_descriptor(STRING_PRODUCT, product) == ESP_OK;
+      if (got_manufacturer && got_product) {
+        break;
+      }
+    }
   }
 
-  uint8_t buffer[64];
-  size_t buffer_len = sizeof(buffer);
-
-  esp_err_t ret = parent_->hid_get_report(HID_REPORT_TYPE_FEATURE, report_id,
-                                           buffer, &buffer_len,
-                                           parent_->get_protocol_timeout());
-  if (ret == ESP_OK && buffer_len > 0) {
-    report.report_id = report_id;
-    report.data.assign(buffer, buffer + buffer_len);
+  if (is_goldenmate(vendor_id, product_id, manufacturer, product)) {
+    ESP_LOGI(GM_TAG, "GoldenMate UPS detected (%04x:%04x)", vendor_id, product_id);
     return true;
   }
+
+  ESP_LOGW(GM_TAG, "%04x:%04x \"%s\" \"%s\" is not a known GoldenMate; set 'protocol: goldenmate' to force it",
+           vendor_id, product_id, manufacturer.c_str(), product.c_str());
   return false;
 }
 
-bool GoldenMateProtocol::detect() {
-  ESP_LOGD(GM_TAG, "Detecting GoldenMate UPS for 0x075D...");
+bool GoldenMateProtocol::initialize() {
+  parent_->get_string_descriptor(STRING_MANUFACTURER, manufacturer_);
+  parent_->get_string_descriptor(STRING_PRODUCT, model_);
+  parent_->get_string_descriptor(STRING_SERIAL, serial_number_);
+  parent_->get_string_descriptor(STRING_CHEMISTRY, battery_type_);
 
-  HidReport megatec;
-  if (!read_feature_report(REPORT_ID_MEGATEC, megatec)) {
-    return false;
-  }
-
-  if (megatec.data.size() < 62) {
-    return false;
-  }
-
-  ESP_LOGI(GM_TAG, "GoldenMate UPS protocol successfully detected!");
+  ESP_LOGI(GM_TAG, "GoldenMate UPS initialized (S/N: %s)", serial_number_.c_str());
   return true;
 }
 
-bool GoldenMateProtocol::initialize() {
-  ESP_LOGD(GM_TAG, "Initializing GoldenMate UPS protocol");
+bool GoldenMateProtocol::read_data(UpsData &data) {
+  uint8_t buffer[limits::MAX_HID_REPORT_SIZE];
+  size_t buffer_len = sizeof(buffer);
 
-  UpsData data;
-  data.device.usb_vendor_id = parent_->get_vendor_id();
-  data.device.usb_product_id = parent_->get_product_id();
-
-  data.device.manufacturer = "GoldenMate";
-  data.device.model = "UPS Pro";
-
-  std::string str;
-  if (parent_->get_string_descriptor(3, str) == ESP_OK && !str.empty()) {
-    data.device.serial_number = str;
+  if (parent_->hid_get_report(HID_REPORT_TYPE_FEATURE, GoldenMateReport::REPORT_ID, buffer, &buffer_len,
+                              parent_->get_protocol_timeout()) != ESP_OK) {
+    return false;
   }
 
+  GoldenMateReport report;
+  if (!GoldenMateReport::parse(buffer, buffer_len, report)) {
+    ESP_LOGW(GM_TAG, "Ignoring implausible status report (%zu bytes)", buffer_len);
+    return false;
+  }
+
+  // As reported over USB, normally "-BMS-" and "Smart-Battery"
+  data.device.manufacturer = manufacturer_;
+  data.device.model = model_;
+  data.device.serial_number = serial_number_;
+  data.device.usb_vendor_id = parent_->get_vendor_id();
+  data.device.usb_product_id = parent_->get_product_id();
   data.device.capabilities.supports_hid_get_report = true;
   data.device.capabilities.supports_runtime_estimation = true;
 
-  ESP_LOGI(GM_TAG, "UPS initialized: %s %s (S/N: %s)",
-           data.device.manufacturer.c_str(),
-           data.device.model.c_str(),
-           data.device.serial_number.c_str());
+  data.battery.level = report.remaining_capacity;
+  data.battery.charge_low = report.warning_capacity;
+  data.battery.low_flag = report.is_low_battery();
+  data.battery.voltage = report.voltage;
+  if (report.config_voltage > 0.0f) {
+    data.battery.voltage_nominal = report.config_voltage;
+  }
+  data.battery.type = battery_type_;
+  if (report.has_runtime()) {
+    data.battery.runtime_minutes = report.runtime_seconds / 60.0f;
+  }
 
+  // Same status words that NUT builds from these flags
+  data.power.ac_present = report.ac_present;
+  data.power.status = report.ac_present ? "OL" : "OB";
+  if (report.discharging) {
+    data.power.status += " DISCHRG";
+  }
+  if (report.charging) {
+    data.power.status += " CHRG";
+  }
+  if (report.is_low_battery()) {
+    data.power.status += " LB";
+  }
+  if (!report.good) {
+    data.power.status += " OFF";
+  }
+
+  if (!report.battery_present) {
+    data.battery.status = battery_status::NOT_PRESENT;
+  } else if (report.charging) {
+    data.battery.status = battery_status::CHARGING;
+  } else if (report.discharging || !report.ac_present) {
+    data.battery.status = battery_status::DISCHARGING;
+  } else if (report.remaining_capacity >= 100) {
+    data.battery.status = battery_status::FULL;
+  } else {
+    data.battery.status = battery_status::NOT_CHARGING;
+  }
+
+  ESP_LOGD(GM_TAG, "Battery=%u%% Runtime=%.0f min Voltage=%.2fV Status=%s", report.remaining_capacity,
+           report.runtime_seconds / 60.0f, report.voltage, data.power.status.c_str());
   return true;
 }
 
-bool GoldenMateProtocol::parse_binary_status(const HidReport &/*report*/, UpsData &/*data*/) {
-  return true;
-}
+bool GoldenMateProtocol::power_action(PowerAction action, uint32_t shutdown_delay, uint32_t start_delay) {
+  bool first = true;
+  for (const auto &write : GoldenMateDelayWrite::sequence(action, shutdown_delay, start_delay)) {
+    if (!first) {
+      delay(COMMAND_GAP_MS);
+    }
+    first = false;
 
-  bool GoldenMateProtocol::parse_megatec_string(const HidReport &report, UpsData &data) {
-  if (report.data.size() < 62) return false;
-
-  const uint8_t *d = report.data.data();
-  std::string packed;
-
-  for (int i = 30; i < 62; i++) {
-    char c = static_cast<char>(d[i]);
-    if (c >= '0' && c <= '9') {
-      packed += c;
-    } else if (c == ' ' || c == 0x00) {
-      packed += '0';
-    } else {
-      ESP_LOGW(GM_TAG, "Garbage byte detected (0x%02X). Hardware buffer is mid-write, dropping read.", d[i]);
+    const auto report = write.encode();
+    ESP_LOGW(GM_TAG, "Writing %s = %d s", write.report_id == GoldenMateDelayWrite::SHUTDOWN_REPORT_ID ?
+             "DelayBeforeShutdown" : "DelayBeforeStartup", static_cast<int>(write.seconds));
+    if (parent_->hid_set_report(HID_REPORT_TYPE_FEATURE, write.report_id, report.data(), report.size(),
+                                parent_->get_protocol_timeout()) != ESP_OK) {
       return false;
     }
   }
-
-  if (packed.size() != 32) return false;
-
-  float runtime_mins = std::atof(packed.substr(OFFSET_RUNTIME, 4).c_str());
-  float battery_pct  = std::atof(packed.substr(OFFSET_SOC, 3).c_str());
-
-  if (battery_pct == 0.0f || runtime_mins == 0.0f) {
-    ESP_LOGW(GM_TAG, "Transient hardware read (0 values detected). Ignoring to prevent graph dips.");
-    return false;
-  }
-
-  data.battery.runtime_minutes = runtime_mins;
-  data.battery.level = battery_pct;
-
-  // Extract additional metrics from the Megatec string
-  // Field 1: Current * 100 (chars 0-3) -> already used for runtime in current logic, but let's check if we should re-map
-  // Actually, based on header, Field 1 is Current. Let's stick to the implementation's discovery that 0-3 is Runtime.
-  
-  // Field 2: Voltage * 100 (chars 4-7)
-  float voltage = std::atof(packed.substr(4, 4).c_str()) / 100.0f;
-  data.battery.voltage = voltage;
-
-  // Field 3: Power * 10 (chars 8-11)
-  float power = std::atof(packed.substr(8, 4).c_str()) / 10.0f;
-  data.power.watts = power;
-
-  // Field 5: Capacity Ah * 10 (chars 15-17)
-  float capacity = std::atof(packed.substr(15, 3).c_str()) / 10.0f;
-  data.battery.capacity_ah = capacity;
-
-  // Field 6: Cycles (chars 18-20)
-  int cycles = std::atoi(packed.substr(18, 3).c_str());
-  data.battery.cycles = cycles;
-
-  // Field 7: Temp * 10 (chars 21-23)
-  float temp = std::atof(packed.substr(21, 3).c_str()) / 10.0f;
-  data.temperature = temp;
-
-  std::string status_str = packed.substr(OFFSET_STATUS, 8);
-  bool on_battery = (status_str.length() > 0 && status_str[0] == '1');
-
-  if (battery_pct >= 100.0f) {
-      this->is_full_ = true;
-      this->below_100_count_ = 0;
-  } else {
-      this->below_100_count_++;
-      if (this->below_100_count_ >= 2) {
-          this->is_full_ = false;
-      }
-  }
-
-  if (on_battery) {
-      data.power.status = "OB DISCHRG";
-      data.battery.status = "Discharging";
-      this->is_full_ = false;
-      this->below_100_count_ = 2;
-  } else {
-      if (this->is_full_) {
-          data.power.status = "OL";
-          data.battery.status = "Full";
-      } else {
-          data.power.status = "OL CHRG";
-          data.battery.status = "Charging";
-      }
-  }
-
-  ESP_LOGI(GM_TAG, "True UPS Data: Batt=%.0f%% | Runtime=%.0f min | Voltage=%.2fV | Power=%.1fW | Temp=%.1fC | Status=%s",
-           battery_pct, runtime_mins, voltage, power, temp, data.power.status.c_str());
-
   return true;
-  }
+}
 
-bool GoldenMateProtocol::read_data(UpsData &data) {
-  bool success = false;
-  HidReport status_report;
-  
-  read_feature_report(REPORT_ID_STATUS, status_report);
+bool GoldenMateProtocol::set_shutdown_delay(int seconds) {
+  ESP_LOGW(GM_TAG, "Not writing the shutdown delay: it would switch the output off. Use a power_action button.");
+  return false;
+}
 
-  HidReport megatec_report;
-  if (read_feature_report(REPORT_ID_MEGATEC, megatec_report)) {
-    if (parse_megatec_string(megatec_report, data)) {
-      success = true;
-    }
-  }
-
-  return success;
+bool GoldenMateProtocol::set_start_delay(int seconds) {
+  ESP_LOGW(GM_TAG, "Not writing the start delay: it is a command on this UPS. Use a power_action button.");
+  return false;
 }
 
 }  // namespace ups_hid

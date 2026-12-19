@@ -1,3 +1,6 @@
+#include "esphome/core/defines.h"
+#ifdef USE_BUTTON
+
 #include "control_button.h"
 #include "constants_ups.h"
 #include "esphome/core/log.h"
@@ -13,7 +16,25 @@ void UpsHidButton::dump_config() {
     ESP_LOGCONFIG(BUTTON_TAG, "  Beeper action: %s", beeper_action_.c_str());
   } else if (button_type_ == BUTTON_TYPE_TEST) {
     ESP_LOGCONFIG(BUTTON_TAG, "  Test action: %s", test_action_.c_str());
+  } else {
+    ESP_LOGCONFIG(BUTTON_TAG, "  Power action: %s", power_action_to_string());
   }
+}
+
+const char *UpsHidButton::power_action_to_string() const {
+  switch (power_action_) {
+    case PowerAction::LOAD_OFF:
+      return "load_off";
+    case PowerAction::LOAD_ON:
+      return "load_on";
+    case PowerAction::SHUTDOWN_RETURN:
+      return "shutdown_return";
+    case PowerAction::SHUTDOWN_STAYOFF:
+      return "shutdown_stayoff";
+    case PowerAction::SHUTDOWN_STOP:
+      return "shutdown_stop";
+  }
+  return "unknown";
 }
 
 void UpsHidButton::press_action() {
@@ -25,6 +46,8 @@ void UpsHidButton::press_action() {
   if (!parent_->is_connected()) {
     if (button_type_ == BUTTON_TYPE_BEEPER) {
       ESP_LOGW(BUTTON_TAG, "UPS not connected, cannot execute beeper action: %s", beeper_action_.c_str());
+    } else if (button_type_ == BUTTON_TYPE_POWER) {
+      ESP_LOGW(BUTTON_TAG, "UPS not connected, cannot execute power action: %s", power_action_to_string());
     } else {
       ESP_LOGW(BUTTON_TAG, "UPS not connected, cannot execute test action: %s", test_action_.c_str());
     }
@@ -93,7 +116,17 @@ void UpsHidButton::press_action() {
       ESP_LOGW(BUTTON_TAG, "Failed to execute test action: %s", test_action_.c_str());
     }
   }
+  else {
+    if (active_protocol->power_action(power_action_, shutdown_delay_, start_delay_)) {
+      ESP_LOGI(BUTTON_TAG, "Power action '%s' sent", power_action_to_string());
+    } else {
+      ESP_LOGE(BUTTON_TAG, "Power action '%s' failed or is not supported by protocol %s", power_action_to_string(),
+               active_protocol->get_protocol_name().c_str());
+    }
+  }
 }
 
 }  // namespace ups_hid
 }  // namespace esphome
+
+#endif  // USE_BUTTON

@@ -18,6 +18,7 @@ esphome:
 packages:
   base_ups: !include ../base_ups.yaml
   essential: !include ../essential_sensors.yaml
+  extended: !include ../extended_sensors.yaml
   controls: !include ../ups_controls.yaml
 
 # Override for testing - faster response
