@@ -1,6 +1,7 @@
 """UPS HID Component for ESPHome - Enhanced validation and configuration."""
 
 import esphome.codegen as cg
+from esphome.components.esp32 import add_idf_component, idf_version
 import esphome.config_validation as cv
 from esphome.config_helpers import filter_source_files_from_defines
 from esphome.const import (
@@ -162,6 +163,11 @@ CONFIG_SCHEMA = cv.All(
 
 
 async def to_code(config):
+    # ESP-IDF 6.0 moved the USB host library to the espressif/usb component.
+    # Same version as ESPHome's usb_host component.
+    if idf_version() >= cv.Version(6, 0, 0):
+        add_idf_component(name="espressif/usb", ref="1.6.1")
+
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
 

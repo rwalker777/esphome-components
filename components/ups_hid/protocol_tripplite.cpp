@@ -28,11 +28,14 @@ class TrippLiteProtocol : public UpsProtocolBase {
       ESP_LOGE(TL_TAG, "HID descriptor unavailable: %s; refusing report-ID guesses", esp_err_to_name(ret));
       return false;
     }
+#if ESPHOME_LOG_LEVEL >= ESPHOME_LOG_LEVEL_VERY_VERBOSE
     // UART logger buffers cannot hold an entire descriptor on one line.
     for (size_t offset = 0; offset < bytes.size(); offset += 16) {
+      char hex[format_hex_pretty_size(16)];
       ESP_LOGVV(TL_TAG, "HID descriptor [%04zu]: %s", offset,
-                format_hex_pretty(bytes.data() + offset, std::min(size_t(16), bytes.size() - offset)).c_str());
+                format_hex_pretty_to(hex, bytes.data() + offset, std::min(size_t(16), bytes.size() - offset)));
     }
+#endif
     if (!decoder_.descriptor.parse(bytes.data(), bytes.size())) {
       ESP_LOGE(TL_TAG, "Unsupported HID descriptor");
       return false;
@@ -82,8 +85,9 @@ class TrippLiteProtocol : public UpsProtocolBase {
             return parent_->hid_get_report(type, id, buffer, length, timeout) == ESP_OK;
           },
           [](uint8_t id, uint32_t usage, const std::vector<uint8_t> &bytes) {
+            char hex[format_hex_pretty_size(hid_power::MAX_REPORT_SIZE)];
             ESP_LOGI(TL_TAG, "Vendor diagnostic ID=0x%02X usage=0x%08lX raw=%s", id, static_cast<unsigned long>(usage),
-                     bytes.empty() ? "unavailable" : format_hex_pretty(bytes.data(), bytes.size()).c_str());
+                     bytes.empty() ? "unavailable" : format_hex_pretty_to(hex, bytes.data(), bytes.size()));
           });
     }
     return success;

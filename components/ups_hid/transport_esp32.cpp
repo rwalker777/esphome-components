@@ -196,7 +196,10 @@ esp_err_t Esp32UsbTransport::hid_get_report(uint8_t report_type, uint8_t report_
                                      data_len, timeout_ms);
     if (ret == ESP_OK) {
         ESP_LOGV(ESP32_USB_TAG, "GET_REPORT type=%u ID=0x%02X length=%zu", report_type, report_id, *data_len);
-        ESP_LOGVV(ESP32_USB_TAG, "Raw report: %s", format_hex_pretty(data, *data_len).c_str());
+#if ESPHOME_LOG_LEVEL >= ESPHOME_LOG_LEVEL_VERY_VERBOSE
+        char hex[format_hex_pretty_size(hid_power::MAX_REPORT_SIZE)];
+        ESP_LOGVV(ESP32_USB_TAG, "Raw report: %s", format_hex_pretty_to(hex, data, *data_len));
+#endif
     }
     return ret;
 }
@@ -245,8 +248,11 @@ esp_err_t Esp32UsbTransport::hid_set_report(uint8_t report_type, uint8_t report_
         interface_number = device_.interface_num;
     }
     size_t actual = data_len;
+#if ESPHOME_LOG_LEVEL >= ESPHOME_LOG_LEVEL_VERY_VERBOSE
+    char hex[format_hex_pretty_size(hid_power::MAX_REPORT_SIZE)];
     ESP_LOGVV(ESP32_USB_TAG, "SET_REPORT type=%u ID=0x%02X payload=%s", report_type, report_id,
-              format_hex_pretty(data, data_len).c_str());
+              format_hex_pretty_to(hex, data, data_len));
+#endif
     esp_err_t ret = control_transfer(0x21, 0x09, (uint16_t(report_type) << 8) | report_id, interface_number, nullptr,
                                      &actual, timeout_ms, data, expected_connection);
     ESP_LOGD(ESP32_USB_TAG, "SET_REPORT type=%u ID=0x%02X result=%s", report_type, report_id, esp_err_to_name(ret));

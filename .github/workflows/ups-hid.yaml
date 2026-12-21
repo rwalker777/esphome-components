@@ -19,11 +19,16 @@ jobs:
       - run: /tmp/ups-transport-recovery-test
   firmware:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 2026.12 builds with ESP-IDF 6, which moved USB host out of the core.
+        esphome: ['2026.11.3', '2026.12.1']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install esphome==2026.10.1
+      - run: pip install esphome==${{ matrix.esphome }}
       - run: python tests/ups_hid/test_sensor_config.py
       - run: esphome compile tests/ups_hid/firmware.yaml
